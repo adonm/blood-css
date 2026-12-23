@@ -16,7 +16,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 Add `css` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name css github:adonm/blood-css@v0.2.0
+blood pkg add --name css github:adonm/blood-css@v0.2.1
 ```
 
 Or add the dependency directly in `package.blood` and run `blood pkg lock`:
