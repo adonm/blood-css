@@ -1,6 +1,8 @@
+/// `css`: pure-Blood CSS3 / Cascade Level 5 stylesheet parser, Selectors Level 4 matcher,
+/// and Bloom-filtered `RuleIndex` style resolution engine. Zero `unsafe`, zero FFI, `caps: []`.
 Package {
     name: "css"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     deps: [
         Dep {

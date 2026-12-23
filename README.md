@@ -16,7 +16,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 Add `css` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add --name css github:adonm/blood-css@v0.1.0
+blood pkg add --name css github:adonm/blood-css@v0.2.0
 ```
 
 Or add the dependency directly in `package.blood` and run `blood pkg lock`:
@@ -36,7 +36,7 @@ Package {
             name: "css"
             source: .Git {
                 url: "https://github.com/adonm/blood-css.git"
-                tag: "v0.1.0"
+                tag: "v0.2.0"
             }
         }
     ]
@@ -93,7 +93,7 @@ let matches = css.match_selector_batch_indexed(doc, ["#nav > li.active", "li:las
 | **Parsing & `@font-face`** | `parse_stylesheet`, `parse_stylesheet_with_context`, `parse_declarations`, `eval_media_query`, `collect_font_faces`, `collect_font_faces_with_context`, `Stylesheet`, `Rule`, `Declaration`, `FontFaceRule` |
 | **Selectors & Indexing** | `matches_selector`, `query_selector_all`, `match_selector_batch_indexed`, `IndexedSelectorHit` |
 | **Color, Text & Motion** | `parse_color`, `parse_color_for_scheme`, `Rgba`, `Rgba.rgb`, `apply_text_transform`, `eval_css_easing` |
-| **Style Value Types** | `Edges`, `Edges.all`, `Edges.xy`, `Display`, `FlexDirection`, `JustifyContent`, `AlignItems`, `AlignSelf`, `AlignContent`, `SizeMode`, `GridTrack`, `GridTrackKind`, `FontWeight`, `TextAlign`, `Position`, `Float`, `Clear`, `Overflow`, `BoxSizing`, `TextTransform`, `Direction`, `UnicodeBidi`, `BorderStyle` |
+| **Style Value Types** | `Edges`, `Edges.all`, `Edges.xy`, `Display`, `FlexDirection`, `JustifyContent`, `AlignItems`, `AlignSelf`, `AlignContent`, `SizeMode`, `GridTrack`, `GridTrackKind`, `FontWeight`, `TextAlign`, `Position`, `Float`, `Clear`, `Overflow`, `BoxSizing`, `TextTransform`, `Direction`, `WritingMode`, `UnicodeBidi`, `BorderStyle` |
 
 ## Development
 
