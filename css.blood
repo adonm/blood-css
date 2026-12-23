@@ -75,6 +75,7 @@ priv enum PseudoClass {
     Host
     HostFn(ComplexSelector)
     HostContext(ComplexSelector)
+    TopLevelNesting
     Never
 }
 
@@ -130,16 +131,74 @@ priv struct ComplexSelector {
     spec_tag: u32
 }
 
+priv struct ContainerQuery {
+    name: str = ""
+    condition: str = ""
+}
+
+priv struct ContainerAncestor {
+    names: Vec<str> = []
+    width: f32 = 900.0
+    height: Option<f32> = .None
+    is_size: bool = false
+    font_size: f32 = 16.0
+}
+
+@derive(Copy)
+priv enum FastDecl {
+    Fallback
+    Display(Display)
+    FlexDirection { dir: FlexDirection, rev: bool }
+    FlexWrap { wrap: bool, rev: bool }
+    JustifyContent { val: JustifyContent, kw: u8 }
+    AlignItems { val: AlignItems, kw: u8 }
+    Color(Rgba)
+    BgColor(Rgba)
+    BgNone
+    BorderColor(Rgba)
+    BorderRadius(f32)
+    BorderShorthand { style: BorderStyle, width: f32, cleared: bool, color: Rgba }
+    BorderSideShorthand { side: u8, style: BorderStyle, width: f32, color: Rgba }
+    FontSize(f32)
+    FontWeight(FontWeight)
+    LineHeight(f32)
+    Opacity(f32)
+    Gap(f32)
+    Padding(Edges)
+    PaddingSide { side: u8, val: f32 }
+    Margin { edges: Edges, left_auto: bool, right_auto: bool, top_auto: bool, bottom_auto: bool }
+    MarginSide { side: u8, val: f32, is_auto: bool }
+    WidthPx(f32)
+    MaxWidthPx(f32)
+    HeightPx(f32)
+    Position(Position)
+    TopPx(f32)
+    ZIndex(i32)
+    TextAlign(TextAlign)
+    Underline(bool)
+    Monospace(bool)
+}
+
+@derive(Copy)
+priv struct FastDeclEntry {
+    fd: FastDecl
+    important: bool
+    is_custom: bool
+}
+
 pub struct Rule {
     priv selectors: Vec<ComplexSelector>
     pub declarations: Vec<Declaration>
+    priv fast_decls: Vec<FastDeclEntry> = []
     priv layer_path: Vec<str> = []
+    priv container_queries: Vec<ContainerQuery> = []
     priv has_normal: bool = false
     priv has_important: bool = false
     priv has_custom_props: bool = false
     priv has_font_or_scheme: bool = false
     priv has_revert_ambiguous: bool = false
     priv has_simple_var: bool = false
+    priv has_container_query: bool = false
 }
 
 pub struct Stylesheet {
@@ -166,6 +225,8 @@ priv struct NodeColorMeta {
     border_expr: Option<str> = .None
     shadow_expr: Option<str> = .None
     color_scheme: ColorScheme = .Auto
+    container_type: u8 = 0
+    container_name: str = ""
 }
 
 @derive(Copy)
@@ -314,9 +375,13 @@ priv fn contains_ascii_ci(hay: str, needle_lower: str) -> bool {
 
 priv fn el_attr_index(el: html.ElementData, name_lower: str) -> Option<u64> {
     let n = el.attrs.len()
+    let wlen = name_lower.len()
     for i in 0..n {
         let an = el.attrs[i].name
-        if an == name_lower || html.eq_ignore_ascii_case(an, name_lower) {
+        if an == name_lower {
+            return .Some(i)
+        }
+        if an.len() == wlen && has_ascii_upper(an) && html.eq_ignore_ascii_case(an, name_lower) {
             return .Some(i)
         }
     }
@@ -939,25 +1004,74 @@ pub fn parse_declarations(input: str) -> Vec<Declaration> {
 
 priv fn parse_declarations_clean(cleaned: str) -> Vec<Declaration> {
     let out: Vec<Declaration> = []
-    let parts = split_top_level(cleaned, ';')
-    for part in parts {
-        let colon: Option<u64> = .None
-        for i in 0..part.len() {
-            if part.byte(i) == ':' {
-                colon = .Some(i)
-                break
+    let b: [u8] = cleaned
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let seg_start = i
+        let pdepth: u32 = 0
+        let bdepth: u32 = 0
+        let brdepth: u32 = 0
+        let quote: u8 = 0
+        let colon_pos: Option<u64> = .None
+        while i < n {
+            let ch = b[i]
+            if quote != 0 {
+                if ch == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if ch == quote { quote = 0 }
+                i += 1
+                continue
             }
+            if ch == '"' || ch == '\'' {
+                quote = ch
+            } else if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            } else if ch == '(' {
+                pdepth += 1
+            } else if ch == ')' && pdepth > 0 {
+                pdepth -= 1
+            } else if ch == '[' {
+                bdepth += 1
+            } else if ch == ']' && bdepth > 0 {
+                bdepth -= 1
+            } else if ch == '{' {
+                brdepth += 1
+            } else if ch == '}' && brdepth > 0 {
+                brdepth -= 1
+            } else if pdepth == 0 && bdepth == 0 && brdepth == 0 {
+                if ch == ':' && colon_pos.is_none() {
+                    colon_pos = .Some(i)
+                } else if ch == ';' {
+                    break
+                }
+            }
+            i += 1
         }
-        if colon is .Some(ci) {
-            let pv: view str = part[0..ci]
-            let prop_raw = pv.to_owned().trim()
-            let is_custom = prop_raw.starts_with("--")
+        let seg_end = i
+        if i < n && b[i] == ';' { i += 1 }
+        if colon_pos is .Some(ci) {
+            let ps = seg_start
+            let pe = ci
+            while ps < pe && is_ws(b[ps]) { ps += 1 }
+            while pe > ps && is_ws(b[pe - 1]) { pe -= 1 }
+            if ps >= pe { continue }
+            let is_custom = pe - ps >= 2 && b[ps] == '-' && b[ps + 1] == '-'
+            let pv: view str = cleaned[ps..pe]
             let prop = if is_custom {
-                prop_raw
+                pv.to_owned()
             } else {
-                ascii_lower_fast(prop_raw)
+                let has_up = for k in ps..pe {
+                    if b[k] >= 'A' && b[k] <= 'Z' { break true }
+                } else {
+                    false
+                }
+                if has_up { html.ascii_lower(pv.to_owned()) } else { pv.to_owned() }
             }
-            let vv: view str = part[ci + 1..]
+            let vv: view str = cleaned[(ci + 1)..seg_end]
             let split = strip_important(vv.to_owned())
             let has_val = if is_custom { split.raw_non_empty } else { !split.value.is_empty() }
             if is_valid_prop_name(prop) && has_val && validate_var_syntax(split.value, 0) {
@@ -1296,7 +1410,7 @@ priv fn eval_supports_factor(toks: Vec<str>, start: u64, end: u64, depth: u32) -
         let grp = toks[start + 1]
         if grp.starts_with("(") && grp.ends_with(")") && grp.len() >= 2 {
             let iv: view str = grp[1..(grp.len() - 1)]
-            return parse_complex_selector(iv.to_owned(), 0).is_some()
+            return parse_selector_list_strict(iv.to_owned()).is_ok()
         }
         return false
     }
@@ -1356,6 +1470,339 @@ priv fn eval_supports_query(raw: str) -> bool {
     let toks = tokenize_media(q)
     if toks.is_empty() { return false }
     eval_supports_conjunction(toks, 0, toks.len(), 0)
+}
+
+priv fn parse_container_query_header(rest_raw: str) -> Option<ContainerQuery> {
+    let s = rest_raw.trim()
+    if s.is_empty() { return .None }
+    // Optional container-name before `(` or `not`
+    let first = s.byte(0)
+    if first == '(' {
+        return .Some(ContainerQuery { name: "", condition: s })
+    }
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && !is_ws(s.byte(i)) && s.byte(i) != '(' { i += 1 }
+    let wv: view str = s[0..i]
+    let w = wv.to_owned()
+    let wl = html.ascii_lower(w)
+    if wl == "not" {
+        return .Some(ContainerQuery { name: "", condition: s })
+    }
+    if wl == "none" || wl == "and" || wl == "or" {
+        return .None
+    }
+    let cond_v: view str = s[i..n]
+    let cond = cond_v.to_owned().trim()
+    if cond.is_empty() { return .None }
+    .Some(ContainerQuery { name: move w, condition: move cond })
+}
+
+priv fn eval_container_range_pair(
+    left: str,
+    op: str,
+    right: str,
+    anc: ContainerAncestor,
+    media: MediaContext,
+) -> Option<bool> {
+    let uc = UnitCtx { em: anc.font_size, rem: 16.0, vw: media.viewport_width, vh: media.viewport_height }
+    if left == "width" || left == "inline-size" {
+        let .Some(px) = parse_length(right, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(anc.width, op, px))
+    }
+    if right == "width" || right == "inline-size" {
+        let .Some(px) = parse_length(left, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(px, op, anc.width))
+    }
+    if left == "height" || left == "block-size" {
+        if !anc.is_size { return .None }
+        let .Some(h) = anc.height else { return .Some(false) }
+        let .Some(px) = parse_length(right, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(h, op, px))
+    }
+    if right == "height" || right == "block-size" {
+        if !anc.is_size { return .None }
+        let .Some(h) = anc.height else { return .Some(false) }
+        let .Some(px) = parse_length(left, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(px, op, h))
+    }
+    if left == "aspect-ratio" {
+        if !anc.is_size { return .None }
+        let .Some(h) = anc.height else { return .Some(false) }
+        if h <= 0.0 { return .Some(false) }
+        let .Some(r) = parse_aspect_ratio(right, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(anc.width / h, op, r))
+    }
+    if right == "aspect-ratio" {
+        if !anc.is_size { return .None }
+        let .Some(h) = anc.height else { return .Some(false) }
+        if h <= 0.0 { return .Some(false) }
+        let .Some(r) = parse_aspect_ratio(left, uc) else { return .Some(false) }
+        return .Some(eval_media_cmp(r, op, anc.width / h))
+    }
+    .Some(false)
+}
+
+priv fn eval_container_range(
+    inner: str,
+    anc: ContainerAncestor,
+    media: MediaContext,
+) -> Option<bool> {
+    let parts: Vec<str> = []
+    let n = inner.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(inner.byte(i)) { i += 1 }
+        if i >= n { break }
+        let ch = inner.byte(i)
+        if ch == '<' || ch == '>' || ch == '=' {
+            if (ch == '<' || ch == '>') && i + 1 < n && inner.byte(i + 1) == '=' {
+                let ov: view str = inner[i..(i + 2)]
+                parts.push(ov.to_owned())
+                i += 2
+            } else {
+                let ov: view str = inner[i..(i + 1)]
+                parts.push(ov.to_owned())
+                i += 1
+            }
+        } else {
+            let start = i
+            while i < n && !is_ws(inner.byte(i)) && inner.byte(i) != '<'
+                && inner.byte(i) != '>' && inner.byte(i) != '='
+            {
+                i += 1
+            }
+            let tv: view str = inner[start..i]
+            parts.push(tv.to_owned())
+        }
+    }
+    if parts.len() == 3 {
+        return eval_container_range_pair(parts[0], parts[1], parts[2], anc, media)
+    }
+    if parts.len() == 5 {
+        let .Some(a) = eval_container_range_pair(parts[0], parts[1], parts[2], anc, media) else {
+            return .None
+        }
+        let .Some(b) = eval_container_range_pair(parts[2], parts[3], parts[4], anc, media) else {
+            return .None
+        }
+        return .Some(a && b)
+    }
+    .Some(false)
+}
+
+priv fn eval_container_feature(
+    inner: str,
+    anc: ContainerAncestor,
+    media: MediaContext,
+) -> Option<bool> {
+    let uc = UnitCtx { em: anc.font_size, rem: 16.0, vw: media.viewport_width, vh: media.viewport_height }
+    if find_first_top_level(inner, ':') is .Some(ci) {
+        let fv: view str = inner[0..ci]
+        let feat = fv.to_owned().trim()
+        let vv: view str = inner[(ci + 1)..]
+        let val = vv.to_owned().trim()
+        if feat == "min-width" || feat == "min-inline-size" {
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(anc.width >= px)
+        }
+        if feat == "max-width" || feat == "max-inline-size" {
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(anc.width <= px)
+        }
+        if feat == "width" || feat == "inline-size" {
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(anc.width == px)
+        }
+        if feat == "min-height" || feat == "min-block-size" {
+            if !anc.is_size { return .None }
+            let .Some(h) = anc.height else { return .Some(false) }
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(h >= px)
+        }
+        if feat == "max-height" || feat == "max-block-size" {
+            if !anc.is_size { return .None }
+            let .Some(h) = anc.height else { return .Some(false) }
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(h <= px)
+        }
+        if feat == "height" || feat == "block-size" {
+            if !anc.is_size { return .None }
+            let .Some(h) = anc.height else { return .Some(false) }
+            let .Some(px) = parse_length(val, uc) else { return .Some(false) }
+            return .Some(h == px)
+        }
+        if feat == "orientation" {
+            if !anc.is_size { return .None }
+            let .Some(h) = anc.height else { return .Some(false) }
+            if val == "landscape" { return .Some(anc.width >= h) }
+            if val == "portrait" { return .Some(h > anc.width) }
+            return .Some(false)
+        }
+        if feat == "aspect-ratio" || feat == "min-aspect-ratio" || feat == "max-aspect-ratio" {
+            if !anc.is_size { return .None }
+            let .Some(h) = anc.height else { return .Some(false) }
+            if h <= 0.0 { return .Some(false) }
+            let .Some(r) = parse_aspect_ratio(val, uc) else { return .Some(false) }
+            let ar = anc.width / h
+            if feat == "min-aspect-ratio" { return .Some(ar >= r) }
+            if feat == "max-aspect-ratio" { return .Some(ar <= r) }
+            return .Some(ar == r)
+        }
+        return .Some(false)
+    }
+    if inner.contains("<") || inner.contains(">") || inner.contains("=") {
+        return eval_container_range(inner, anc, media)
+    }
+    if inner == "width" || inner == "inline-size" {
+        return .Some(anc.width > 0.0)
+    }
+    if inner == "height" || inner == "block-size" {
+        if !anc.is_size { return .None }
+        let .Some(h) = anc.height else { return .Some(false) }
+        return .Some(h > 0.0)
+    }
+    .Some(false)
+}
+
+priv fn eval_container_factor(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    anc: ContainerAncestor,
+    media: MediaContext,
+    depth: u32,
+) -> Option<bool> {
+    if depth > 16 || start >= end { return .Some(false) }
+    if toks[start] == "not" {
+        let .Some(v) = eval_container_factor(toks, start + 1, end, anc, media, depth + 1) else {
+            return .None
+        }
+        return .Some(!v)
+    }
+    if end - start != 1 { return .Some(false) }
+    let tok = toks[start]
+    if tok.starts_with("(") && tok.ends_with(")") && tok.len() >= 2 {
+        let iv: view str = tok[1..(tok.len() - 1)]
+        let inner = iv.to_owned().trim()
+        if inner.is_empty() { return .Some(false) }
+        let starts_not = inner.starts_with("not") && inner.len() > 3
+            && (is_ws(inner.byte(3)) || inner.byte(3) == '(')
+        if inner.starts_with("(") || starts_not {
+            let sub = tokenize_media(inner)
+            return eval_container_conjunction(sub, 0, sub.len(), anc, media, depth + 1)
+        }
+        return eval_container_feature(inner, anc, media)
+    }
+    .Some(false)
+}
+
+priv fn eval_container_and_chain(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    anc: ContainerAncestor,
+    media: MediaContext,
+    depth: u32,
+) -> Option<bool> {
+    if depth > 16 || start >= end { return .Some(false) }
+    let seg_start = start
+    let saw_unknown = false
+    for i in start..end {
+        if toks[i] == "and" {
+            match eval_container_factor(toks, seg_start, i, anc, media, depth) {
+                .Some(false) => return .Some(false)
+                .None => { saw_unknown = true }
+                .Some(true) => {}
+            }
+            seg_start = i + 1
+        }
+    }
+    match eval_container_factor(toks, seg_start, end, anc, media, depth) {
+        .Some(false) => .Some(false)
+        .None => .None
+        .Some(true) => if saw_unknown { .None } else { .Some(true) }
+    }
+}
+
+priv fn eval_container_conjunction(
+    toks: Vec<str>,
+    start: u64,
+    end: u64,
+    anc: ContainerAncestor,
+    media: MediaContext,
+    depth: u32,
+) -> Option<bool> {
+    if depth > 16 || start >= end { return .Some(false) }
+    let has_or = for i in start..end {
+        if toks[i] == "or" { break true }
+    } else {
+        false
+    }
+    if !has_or {
+        return eval_container_and_chain(toks, start, end, anc, media, depth)
+    }
+    let seg_start = start
+    let saw_unknown = false
+    for i in start..end {
+        if toks[i] == "or" {
+            match eval_container_and_chain(toks, seg_start, i, anc, media, depth) {
+                .Some(true) => return .Some(true)
+                .None => { saw_unknown = true }
+                .Some(false) => {}
+            }
+            seg_start = i + 1
+        }
+    }
+    match eval_container_and_chain(toks, seg_start, end, anc, media, depth) {
+        .Some(true) => .Some(true)
+        .None => .None
+        .Some(false) => if saw_unknown { .None } else { .Some(false) }
+    }
+}
+
+priv fn container_query_needs_size(cond_lower: str) -> bool {
+    cond_lower.contains("height") || cond_lower.contains("block-size")
+        || cond_lower.contains("aspect-ratio") || cond_lower.contains("orientation")
+}
+
+priv fn eval_single_container_query(
+    cq: ContainerQuery,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+) -> bool {
+    if containers.is_empty() { return false }
+    let q = html.ascii_lower(cq.condition.trim())
+    if q.is_empty() { return false }
+    let toks = tokenize_media(q)
+    if toks.is_empty() { return false }
+    let needs_size = container_query_needs_size(q)
+    let k = containers.len()
+    while k > 0 {
+        k -= 1
+        let anc = containers[k]
+        if !cq.name.is_empty() && !anc.names.contains(cq.name) {
+            continue
+        }
+        if needs_size && !anc.is_size {
+            continue
+        }
+        return eval_container_conjunction(toks, 0, toks.len(), anc, media, 0) == .Some(true)
+    }
+    false
+}
+
+priv fn eval_container_queries(
+    cqs: Vec<ContainerQuery>,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+) -> bool {
+    for cq in cqs {
+        if !eval_single_container_query(cq, containers, media) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn parse_layer_name_segments(raw: str) -> Option<Vec<str>> {
@@ -1544,10 +1991,973 @@ priv fn parse_font_face_rule(decl_text: str) -> Option<FontFaceRule> {
     .Some(FontFaceRule { family, src_urls, weight_bold, italic })
 }
 
+priv fn contains_nesting_amp(sel: str) -> bool {
+    let n = sel.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let ch = sel.byte(i)
+        if quote != 0 {
+            if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        } else if ch == '&' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_top_level_combinator(sel: str) -> bool {
+    let n = sel.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    let pdepth: u32 = 0
+    let bdepth: u32 = 0
+    while i < n {
+        let ch = sel.byte(i)
+        if quote != 0 {
+            if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+        } else if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        } else if ch == '(' {
+            pdepth += 1
+        } else if ch == ')' && pdepth > 0 {
+            pdepth -= 1
+        } else if ch == '[' {
+            bdepth += 1
+        } else if ch == ']' && bdepth > 0 {
+            bdepth -= 1
+        } else if pdepth == 0 && bdepth == 0 {
+            if is_ws(ch) || ch == '>' || ch == '+' || ch == '~' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn replace_nesting_amp(sub: str, parent_direct: str, parent_is: str, parent_simple: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(sub.len() + parent_is.len() + 8)
+    let n = sub.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let ch = sub.byte(i)
+        if quote != 0 {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(sub.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == '\\' && i + 1 < n {
+            out.push_byte(ch)
+            out.push_byte(sub.byte(i + 1))
+            i += 2
+            continue
+        }
+        if ch == '&' {
+            let at_compound_start = i == 0 || {
+                let prev = sub.byte(i - 1)
+                is_ws(prev) || prev == '>' || prev == '+' || prev == '~' || prev == '(' || prev == ','
+            }
+            let next_starts_compound_sep = i + 1 >= n || {
+                let nxt = sub.byte(i + 1)
+                is_ws(nxt) || nxt == '>' || nxt == '+' || nxt == '~' || nxt == ')' || nxt == ','
+                    || nxt == '.' || nxt == '#' || nxt == '[' || nxt == ':'
+            }
+            if parent_simple && at_compound_start && next_starts_compound_sep {
+                out.push_str(parent_direct)
+            } else {
+                out.push_str(parent_is)
+            }
+            i += 1
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn desugar_nested_selectors(parent_sels: Vec<str>, nested_raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if parent_sels.is_empty() { return out }
+    let joined = std.text.join(parent_sels, ", ")
+    let parent_is = ":is(${joined})"
+    let single_parent = parent_sels.len() == 1
+    let parent_direct = if single_parent { parent_sels[0].clone() } else { parent_is.clone() }
+    let parent_simple = single_parent && !has_top_level_combinator(parent_sels[0])
+    let sub_parts = split_top_level(nested_raw, ',')
+    for sp in sub_parts {
+        let sub = trim_css(sp)
+        if sub.is_empty() { continue }
+        if contains_nesting_amp(sub) {
+            out.push(replace_nesting_amp(sub, parent_direct, parent_is, parent_simple))
+        } else if single_parent && !has_top_level_combinator(parent_sels[0]) {
+            out.push("${parent_sels[0]} ${sub}")
+        } else {
+            out.push("${parent_is} ${sub}")
+        }
+    }
+    out
+}
+
+priv fn compile_static_border(val: str) -> Option<(BorderStyle, f32, bool, Rgba)> {
+    let vb: [u8] = val
+    let n = vb.len()
+    let has_w = false
+    let w_val: f32 = 0.0
+    let cleared = false
+    let has_s = false
+    let s_val = BorderStyle.None
+    let has_c = false
+    let c_val = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(vb[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ws(vb[i]) { i += 1 }
+        let tv: view str = val[start..i]
+        if parse_fast_px(tv) is .Some(px) {
+            if px < 0.0 { return .None }
+            has_w = true
+            w_val = px
+            if px == 0.0 { cleared = true }
+            continue
+        }
+        if vb[start] == '#' {
+            let .Some(c) = parse_hex_color_bytes(vb, start, i) else { return .None }
+            has_c = true
+            c_val = c
+            continue
+        }
+        if i - start == 5 && bytes_eq_ascii_ci(vb, start, i, "solid") {
+            has_s = true
+            s_val = .Solid
+            continue
+        }
+        if i - start == 6 && bytes_eq_ascii_ci(vb, start, i, "dashed") {
+            has_s = true
+            s_val = .Dashed
+            continue
+        }
+        if i - start == 6 && bytes_eq_ascii_ci(vb, start, i, "dotted") {
+            has_s = true
+            s_val = .Dotted
+            continue
+        }
+        return .None
+    }
+    if has_w && has_s && has_c {
+        .Some((s_val, w_val, cleared, c_val))
+    } else {
+        .None
+    }
+}
+
+priv fn compile_fast_edges(val: str, allow_auto: bool, allow_neg: bool) -> Option<(Edges, bool, bool, bool, bool)> {
+    let vb: [u8] = val
+    let n = vb.len()
+    let e0 = EdgeToken { value: 0.0, is_auto: false }
+    let e1 = EdgeToken { value: 0.0, is_auto: false }
+    let e2 = EdgeToken { value: 0.0, is_auto: false }
+    let e3 = EdgeToken { value: 0.0, is_auto: false }
+    let count: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(vb[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ws(vb[i]) { i += 1 }
+        if count >= 4 { return .None }
+        let tv: view str = val[start..i]
+        let tok: Option<EdgeToken> = if allow_auto && i - start == 4 && bytes_eq_ascii_ci(vb, start, i, "auto") {
+            .Some(EdgeToken { value: 0.0, is_auto: true })
+        } else if parse_fast_px(tv) is .Some(px) {
+            if !allow_neg && px < 0.0 { .None } else { .Some(EdgeToken { value: px, is_auto: false }) }
+        } else {
+            .None
+        }
+        let .Some(parsed) = tok else { return .None }
+        if count == 0 { e0 = parsed }
+        else if count == 1 { e1 = parsed }
+        else if count == 2 { e2 = parsed }
+        else { e3 = parsed }
+        count += 1
+    }
+    if count == 0 { return .None }
+    if count == 1 {
+        return .Some((Edges.all(e0.value), e0.is_auto, e0.is_auto, e0.is_auto, e0.is_auto))
+    }
+    if count == 2 {
+        return .Some((Edges.xy(e1.value, e0.value), e1.is_auto, e1.is_auto, e0.is_auto, e0.is_auto))
+    }
+    if count == 3 {
+        return .Some((
+            Edges { top: e0.value, right: e1.value, bottom: e2.value, left: e1.value },
+            e1.is_auto, e1.is_auto, e0.is_auto, e2.is_auto,
+        ))
+    }
+    .Some((
+        Edges { top: e0.value, right: e1.value, bottom: e2.value, left: e3.value },
+        e3.is_auto, e1.is_auto, e0.is_auto, e2.is_auto,
+    ))
+}
+
+priv fn compile_fast_decl(d: Declaration) -> FastDecl {
+    let prop = d.property
+    if prop.starts_with("--") { return .Fallback }
+    let raw = d.value
+    let rb: [u8] = raw
+    let span = trim_ascii_span(raw)
+    if span.0 >= span.1 { return .Fallback }
+    if contains_var_call_bytes(rb) { return .Fallback }
+    let tv: view str = raw[span.0..span.1]
+    if is_css_wide_kw_candidate(tv) { return .Fallback }
+    if rb[span.0] >= 0x80 || rb[span.1 - 1] >= 0x80 { return .Fallback }
+
+    match prop {
+        "display" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "block") { return .Display(.Block) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "inline") { return .Display(.Inline) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "flex") { return .Display(.Flex) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "none") { return .Display(.None) }
+            .Fallback
+        }
+        "flex-direction" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "row") { return .FlexDirection { dir: .Row, rev: false } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "column") { return .FlexDirection { dir: .Column, rev: false } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "row-reverse") { return .FlexDirection { dir: .Row, rev: true } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "column-reverse") { return .FlexDirection { dir: .Column, rev: true } }
+            .Fallback
+        }
+        "flex-wrap" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "wrap") { return .FlexWrap { wrap: true, rev: false } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "nowrap") { return .FlexWrap { wrap: false, rev: false } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "wrap-reverse") { return .FlexWrap { wrap: true, rev: true } }
+            .Fallback
+        }
+        "justify-content" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "space-between") { return .JustifyContent { val: .SpaceBetween, kw: 4 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "center") { return .JustifyContent { val: .Center, kw: 3 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "flex-start") { return .JustifyContent { val: .Start, kw: 1 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "flex-end") { return .JustifyContent { val: .End, kw: 2 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "space-around") { return .JustifyContent { val: .SpaceAround, kw: 5 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "space-evenly") { return .JustifyContent { val: .SpaceEvenly, kw: 6 } }
+            .Fallback
+        }
+        "align-items" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "center") { return .AlignItems { val: .Center, kw: 4 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "stretch") { return .AlignItems { val: .Stretch, kw: 1 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "flex-start") { return .AlignItems { val: .Start, kw: 2 } }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "flex-end") { return .AlignItems { val: .End, kw: 3 } }
+            .Fallback
+        }
+        "color" => {
+            if rb[span.0] == '#' {
+                if parse_hex_color_bytes(rb, span.0, span.1) is .Some(c) { return .Color(c) }
+            }
+            .Fallback
+        }
+        "background-color" => {
+            if rb[span.0] == '#' {
+                if parse_hex_color_bytes(rb, span.0, span.1) is .Some(c) { return .BgColor(c) }
+            } else if bytes_eq_ascii_ci(rb, span.0, span.1, "transparent") {
+                return .BgNone
+            }
+            .Fallback
+        }
+        "background" => {
+            if rb[span.0] == '#' {
+                if parse_hex_color_bytes(rb, span.0, span.1) is .Some(c) { return .BgColor(c) }
+            } else if bytes_eq_ascii_ci(rb, span.0, span.1, "transparent")
+                || bytes_eq_ascii_ci(rb, span.0, span.1, "none")
+            {
+                return .BgNone
+            }
+            .Fallback
+        }
+        "border-color" => {
+            if rb[span.0] == '#' {
+                if parse_hex_color_bytes(rb, span.0, span.1) is .Some(c) { return .BorderColor(c) }
+            }
+            .Fallback
+        }
+        "border-radius" => {
+            if parse_fast_px(tv) is .Some(px) { return .BorderRadius(px) }
+            .Fallback
+        }
+        "border" => {
+            if compile_static_border(tv) is .Some((bs, w, cleared, c)) {
+                return .BorderShorthand { style: bs, width: w, cleared, color: c }
+            }
+            .Fallback
+        }
+        "border-top" => {
+            if compile_static_border(tv) is .Some((bs, w, _, c)) {
+                return .BorderSideShorthand { side: 0, style: bs, width: w, color: c }
+            }
+            .Fallback
+        }
+        "border-right" => {
+            if compile_static_border(tv) is .Some((bs, w, _, c)) {
+                return .BorderSideShorthand { side: 1, style: bs, width: w, color: c }
+            }
+            .Fallback
+        }
+        "border-bottom" => {
+            if compile_static_border(tv) is .Some((bs, w, _, c)) {
+                return .BorderSideShorthand { side: 2, style: bs, width: w, color: c }
+            }
+            .Fallback
+        }
+        "border-left" => {
+            if compile_static_border(tv) is .Some((bs, w, _, c)) {
+                return .BorderSideShorthand { side: 3, style: bs, width: w, color: c }
+            }
+            .Fallback
+        }
+        "font-size" => {
+            if parse_fast_px(tv) is .Some(px) {
+                return .FontSize(std.num.clamp(px, 10.0, 56.0))
+            }
+            .Fallback
+        }
+        "font-weight" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "bold")
+                || bytes_eq_ascii_ci(rb, span.0, span.1, "bolder")
+            {
+                return .FontWeight(.Bold)
+            }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "normal")
+                || bytes_eq_ascii_ci(rb, span.0, span.1, "lighter")
+            {
+                return .FontWeight(.Normal)
+            }
+            if (try std.num.parse_u64(tv)).ok() is .Some(num) {
+                return .FontWeight(if num >= 600 { .Bold } else { .Normal })
+            }
+            .Fallback
+        }
+        "font-family" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "monospace") {
+                return .Monospace(true)
+            }
+            .Fallback
+        }
+        "line-height" => {
+            if is_ascii_digit(rb[span.1 - 1]) {
+                let has_paren = for k in span.0..span.1 {
+                    if rb[k] == '(' { break true }
+                } else {
+                    false
+                }
+                if !has_paren {
+                    if parse_f64_css(tv) is .Some(v) {
+                        return .LineHeight(std.num.clamp(v.to_f32(), 1.0, 3.0))
+                    }
+                }
+            }
+            .Fallback
+        }
+        "opacity" => {
+            if is_ascii_digit(rb[span.1 - 1]) {
+                if parse_f64_css(tv) is .Some(v) {
+                    return .Opacity(std.num.clamp(v.to_f32(), 0.0, 1.0))
+                }
+            }
+            .Fallback
+        }
+        "gap" | "grid-gap" => {
+            if parse_fast_px(tv) is .Some(px) {
+                if px >= 0.0 { return .Gap(px) }
+            }
+            .Fallback
+        }
+        "padding" => {
+            if compile_fast_edges(tv, false, false) is .Some((edges, _, _, _, _)) {
+                return .Padding(edges)
+            }
+            .Fallback
+        }
+        "padding-top" | "padding-block-start" => {
+            if parse_fast_px(tv) is .Some(px) {
+                if px >= 0.0 { return .PaddingSide { side: 0, val: px } }
+            }
+            .Fallback
+        }
+        "padding-right" | "padding-inline-end" => {
+            if parse_fast_px(tv) is .Some(px) {
+                if px >= 0.0 { return .PaddingSide { side: 1, val: px } }
+            }
+            .Fallback
+        }
+        "padding-bottom" | "padding-block-end" => {
+            if parse_fast_px(tv) is .Some(px) {
+                if px >= 0.0 { return .PaddingSide { side: 2, val: px } }
+            }
+            .Fallback
+        }
+        "padding-left" | "padding-inline-start" => {
+            if parse_fast_px(tv) is .Some(px) {
+                if px >= 0.0 { return .PaddingSide { side: 3, val: px } }
+            }
+            .Fallback
+        }
+        "margin" => {
+            if compile_fast_edges(tv, true, true) is .Some((edges, la, ra, ta, ba)) {
+                return .Margin { edges, left_auto: la, right_auto: ra, top_auto: ta, bottom_auto: ba }
+            }
+            .Fallback
+        }
+        "margin-top" | "margin-block-start" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "auto") {
+                return .MarginSide { side: 0, val: 0.0, is_auto: true }
+            }
+            if parse_fast_px(tv) is .Some(px) { return .MarginSide { side: 0, val: px, is_auto: false } }
+            .Fallback
+        }
+        "margin-right" | "margin-inline-end" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "auto") {
+                return .MarginSide { side: 1, val: 0.0, is_auto: true }
+            }
+            if parse_fast_px(tv) is .Some(px) { return .MarginSide { side: 1, val: px, is_auto: false } }
+            .Fallback
+        }
+        "margin-bottom" | "margin-block-end" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "auto") {
+                return .MarginSide { side: 2, val: 0.0, is_auto: true }
+            }
+            if parse_fast_px(tv) is .Some(px) { return .MarginSide { side: 2, val: px, is_auto: false } }
+            .Fallback
+        }
+        "margin-left" | "margin-inline-start" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "auto") {
+                return .MarginSide { side: 3, val: 0.0, is_auto: true }
+            }
+            if parse_fast_px(tv) is .Some(px) { return .MarginSide { side: 3, val: px, is_auto: false } }
+            .Fallback
+        }
+        "width" | "inline-size" => {
+            if parse_fast_px(tv) is .Some(px) { return .WidthPx(px) }
+            .Fallback
+        }
+        "max-width" | "max-inline-size" => {
+            if parse_fast_px(tv) is .Some(px) { return .MaxWidthPx(px) }
+            .Fallback
+        }
+        "height" | "block-size" => {
+            if parse_fast_px(tv) is .Some(px) { return .HeightPx(px) }
+            .Fallback
+        }
+        "position" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "static") { return .Position(.Static) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "relative") { return .Position(.Relative) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "absolute") { return .Position(.Absolute) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "fixed") { return .Position(.Fixed) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "sticky") { return .Position(.Sticky) }
+            .Fallback
+        }
+        "top" | "inset-block-start" => {
+            if parse_fast_px(tv) is .Some(px) { return .TopPx(px) }
+            .Fallback
+        }
+        "z-index" => {
+            if parse_signed_i64(tv) is .Some(z) {
+                return .ZIndex(std.num.clamp(z, -2147483648, 2147483647).to_i32())
+            }
+            .Fallback
+        }
+        "text-align" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "left") { return .TextAlign(.Left) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "center") { return .TextAlign(.Center) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "right") { return .TextAlign(.Right) }
+            .Fallback
+        }
+        "text-decoration" | "text-decoration-line" => {
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "underline") { return .Underline(true) }
+            if bytes_eq_ascii_ci(rb, span.0, span.1, "none") { return .Underline(false) }
+            .Fallback
+        }
+        _ => .Fallback
+    }
+}
+
+priv fn apply_fast_decl(
+    fd: FastDecl,
+    mut st: ComputedStyle,
+    mut meta: NodeColorMeta,
+    mut ctx: ApplyContext,
+) -> bool {
+    match fd {
+        .Fallback => return false
+        .Display(d) => {
+            st.display = d
+            if d == .Inline || d == .Flex {
+                st.inline_flex = false
+                st.inline_grid = false
+            }
+        }
+        .FlexDirection { dir, rev } => {
+            st.flex_direction = dir
+            st.flex_reverse = rev
+        }
+        .FlexWrap { wrap, rev } => {
+            st.flex_wrap = wrap
+            st.flex_wrap_reverse = rev
+        }
+        .JustifyContent { val, kw } => {
+            st.justify_content = val
+            st.justify_content_kw = kw
+        }
+        .AlignItems { val, kw } => {
+            st.align_items = val
+            st.align_items_kw = kw
+        }
+        .Color(c) => { st.color = c }
+        .BgColor(c) => {
+            st.background = .Some(c)
+            meta.bg_expr = .None
+            ctx.bg_current = false
+        }
+        .BgNone => {
+            st.background = .None
+            meta.bg_expr = .None
+            ctx.bg_current = false
+        }
+        .BorderColor(c) => {
+            st.border_color = .Some(c)
+            meta.border_expr = .None
+            ctx.border_current = false
+        }
+        .BorderRadius(px) => { st.border_radius = px }
+        .BorderShorthand { style, width, cleared, color } => {
+            st.border_style = style
+            ctx.border_style_explicit = true
+            st.border_width = width
+            ctx.border_width_explicit = true
+            if cleared {
+                st.border_top_width = 0.0
+                st.border_right_width = 0.0
+                st.border_bottom_width = 0.0
+                st.border_left_width = 0.0
+            }
+            st.border_color = .Some(color)
+            meta.border_expr = .None
+            ctx.border_current = false
+        }
+        .BorderSideShorthand { side, style, width, color } => {
+            if is_visible_border_style_val(style) { st.border_style = style }
+            if side == 0 { st.border_top_width = width }
+            else if side == 1 { st.border_right_width = width }
+            else if side == 2 { st.border_bottom_width = width }
+            else { st.border_left_width = width }
+            ctx.border_width_explicit = true
+            st.border_color = .Some(color)
+            meta.border_expr = .None
+            ctx.border_current = false
+        }
+        .FontSize(px) => { st.font_size = px }
+        .FontWeight(fw) => { st.font_weight = fw }
+        .LineHeight(lh) => { st.line_height = lh }
+        .Opacity(op) => { st.opacity = op }
+        .Gap(px) => {
+            st.gap = px
+            st.row_gap = .Some(px)
+            st.column_gap = .Some(px)
+        }
+        .Padding(edges) => { st.padding = edges }
+        .PaddingSide { side, val } => {
+            if side == 0 { st.padding.top = val }
+            else if side == 1 { st.padding.right = val }
+            else if side == 2 { st.padding.bottom = val }
+            else { st.padding.left = val }
+        }
+        .Margin { edges, left_auto, right_auto, top_auto, bottom_auto } => {
+            st.margin = edges
+            st.margin_left_auto = left_auto
+            st.margin_right_auto = right_auto
+            st.margin_top_auto = top_auto
+            st.margin_bottom_auto = bottom_auto
+            st.margin_auto_x = left_auto && right_auto
+        }
+        .MarginSide { side, val, is_auto } => {
+            if side == 0 {
+                st.margin.top = val
+                st.margin_top_auto = is_auto
+            } else if side == 1 {
+                st.margin.right = val
+                st.margin_right_auto = is_auto
+                st.margin_auto_x = st.margin_left_auto && st.margin_right_auto
+            } else if side == 2 {
+                st.margin.bottom = val
+                st.margin_bottom_auto = is_auto
+            } else {
+                st.margin.left = val
+                st.margin_left_auto = is_auto
+                st.margin_auto_x = st.margin_left_auto && st.margin_right_auto
+            }
+        }
+        .WidthPx(px) => {
+            st.width_mode = .Length
+            st.width = .Some(px)
+            st.width_percent = .None
+            st.fit_content_width = .None
+        }
+        .MaxWidthPx(px) => {
+            st.max_width_mode = .Length
+            st.max_width = .Some(px)
+        }
+        .HeightPx(px) => {
+            st.height_mode = .Length
+            st.height = .Some(px)
+            st.height_percent = .None
+            st.fit_content_height = .None
+        }
+        .Position(pos) => { st.position = pos }
+        .TopPx(px) => { st.top = .Some(px) }
+        .ZIndex(z) => { st.z_index = z }
+        .TextAlign(ta) => { st.text_align = ta }
+        .Underline(on) => {
+            st.underline = on
+            st.line_through = false
+        }
+        .Monospace(m) => { st.monospace = m }
+    }
+    true
+}
+
+priv fn push_parsed_rule(
+    sel_strs: Vec<str>,
+    move decls: Vec<Declaration>,
+    layer_prefix: Vec<str>,
+    container_queries: Vec<ContainerQuery>,
+    mut rules: Vec<Rule>,
+) {
+    if sel_strs.is_empty() || decls.is_empty() { return }
+    let selectors: Vec<ComplexSelector> = []
+    for sp in sel_strs {
+        if parse_complex_selector(sp, 0) is .Some(cs) {
+            selectors.push(move cs)
+        }
+    }
+    if selectors.is_empty() { return }
+    let has_normal = false
+    let has_important = false
+    let has_custom_props = false
+    let has_font_or_scheme = false
+    let has_revert_ambiguous = false
+    let has_simple_var = false
+    let has_container_query = !container_queries.is_empty()
+    let fast_decls: Vec<FastDeclEntry> = Vec.with_capacity(decls.len())
+    for d in decls {
+        let is_custom = d.property.starts_with("--")
+        fast_decls.push(FastDeclEntry {
+            fd: if is_custom { .Fallback } else { compile_fast_decl(d) }
+            important: d.important
+            is_custom
+        })
+        if d.important { has_important = true }
+        if is_custom {
+            has_custom_props = true
+        } else {
+            if !d.important { has_normal = true }
+            let p = d.property
+            if p == "font-size" || p == "font" || p == "color-scheme" || p == "all" {
+                has_font_or_scheme = true
+            }
+            let rk = decl_revert_kind(d.value)
+            if rk == 2 {
+                has_revert_ambiguous = true
+            } else if rk == 1 {
+                has_simple_var = true
+            }
+        }
+    }
+    rules.push(Rule {
+        selectors: move selectors
+        declarations: move decls
+        fast_decls: move fast_decls
+        layer_path: layer_prefix.clone()
+        container_queries: container_queries.clone()
+        has_normal
+        has_important
+        has_custom_props
+        has_font_or_scheme
+        has_revert_ambiguous
+        has_simple_var
+        has_container_query
+    })
+}
+
+priv fn parse_style_rule_body(
+    body: str,
+    parent_sels: Vec<str>,
+    media: MediaContext,
+    layer_prefix: Vec<str>,
+    container_queries: Vec<ContainerQuery>,
+    depth: u32,
+    mut anon_counter: u64,
+    mut layer_decls: Vec<Vec<str>>,
+    mut rules: Vec<Rule>,
+    mut font_faces: Vec<FontFaceRule>,
+) {
+    if depth > 16 { return }
+    // Fast path: flat declaration list (no nested blocks or nested at-rules).
+    if !body.contains("{") {
+        let decls = parse_declarations_clean(body)
+        push_parsed_rule(parent_sels, move decls, layer_prefix, container_queries, mut rules)
+        return
+    }
+
+    let n = body.len()
+    let i: u64 = 0
+    let pending_decls: Vec<Declaration> = []
+
+    while i < n {
+        while i < n && (is_ws(body.byte(i)) || body.byte(i) == ';') { i += 1 }
+        if i >= n { break }
+
+        if body.byte(i) == '@' {
+            if !pending_decls.is_empty() {
+                let flushed = std.mem.replace(mut pending_decls, [])
+                push_parsed_rule(parent_sels, move flushed, layer_prefix, container_queries, mut rules)
+            }
+            let h_start = i
+            i = scan_to_rule_delim(body, i, true)
+            let hv: view str = body[h_start..i]
+            let header_raw = hv.to_owned().trim()
+            let header = html.ascii_lower(header_raw)
+            if i < n && body.byte(i) == ';' {
+                if header.starts_with("@layer") && header.len() > 6 && is_ws(header.byte(6)) {
+                    let nv: view str = header_raw[6..]
+                    let names = split_top_level(nv.to_owned(), ',')
+                    for nm in names {
+                        if parse_layer_name_segments(nm) is .Some(segs) {
+                            layer_decls.push(append_layer_path(layer_prefix, segs))
+                        }
+                    }
+                }
+                i += 1
+                continue
+            }
+            if i < n && body.byte(i) == '{' {
+                let block_start = i + 1
+                let close_pos = find_matching_delim(body, i, '{', '}') ?? n
+                if header == "@layer"
+                    || (header.starts_with("@layer") && header.len() > 6 && is_ws(header.byte(6)))
+                {
+                    let rest_name = if header_raw.len() > 6 {
+                        let rv: view str = header_raw[6..]
+                        rv.to_owned().trim()
+                    } else {
+                        ""
+                    }
+                    let next_prefix: Option<Vec<str>> = if rest_name.is_empty() {
+                        let anon_seg = "__anon_${anon_counter}"
+                        anon_counter += 1
+                        let p = layer_prefix.clone()
+                        p.push(move anon_seg)
+                        .Some(move p)
+                    } else if parse_layer_name_segments(rest_name) is .Some(segs) {
+                        .Some(append_layer_path(layer_prefix, segs))
+                    } else {
+                        .None
+                    }
+                    if next_prefix is .Some(np) {
+                        layer_decls.push(np.clone())
+                        if block_start < close_pos {
+                            let inner_v: view str = body[block_start..close_pos]
+                            parse_style_rule_body(
+                                inner_v.to_owned(),
+                                parent_sels,
+                                media,
+                                np,
+                                container_queries,
+                                depth + 1,
+                                mut anon_counter,
+                                mut layer_decls,
+                                mut rules,
+                                mut font_faces,
+                            )
+                        }
+                    }
+                } else if header.starts_with("@container") && header.len() > 10
+                    && (is_ws(header.byte(10)) || header.byte(10) == '(')
+                {
+                    let qv: view str = header_raw[10..]
+                    if parse_container_query_header(qv.to_owned()) is .Some(cq) {
+                        let next_cqs = container_queries.clone()
+                        next_cqs.push(move cq)
+                        if block_start < close_pos {
+                            let inner_v: view str = body[block_start..close_pos]
+                            parse_style_rule_body(
+                                inner_v.to_owned(),
+                                parent_sels,
+                                media,
+                                layer_prefix,
+                                next_cqs,
+                                depth + 1,
+                                mut anon_counter,
+                                mut layer_decls,
+                                mut rules,
+                                mut font_faces,
+                            )
+                        }
+                    }
+                } else {
+                    let unwrap = if header == "@media" {
+                        true
+                    } else if header.starts_with("@media") && header.len() > 6
+                        && (is_ws(header.byte(6)) || header.byte(6) == '(')
+                    {
+                        let qv: view str = header[6..]
+                        eval_media_query(qv.to_owned(), media)
+                    } else if header.starts_with("@supports") && header.len() > 9
+                        && (is_ws(header.byte(9)) || header.byte(9) == '(')
+                    {
+                        let qv: view str = header[9..]
+                        eval_supports_query(qv.to_owned())
+                    } else {
+                        false
+                    }
+                    if unwrap && block_start < close_pos {
+                        let inner_v: view str = body[block_start..close_pos]
+                        parse_style_rule_body(
+                            inner_v.to_owned(),
+                            parent_sels,
+                            media,
+                            layer_prefix,
+                            container_queries,
+                            depth + 1,
+                            mut anon_counter,
+                            mut layer_decls,
+                            mut rules,
+                            mut font_faces,
+                        )
+                    }
+                }
+                i = if close_pos < n { close_pos + 1 } else { n }
+            }
+            continue
+        }
+
+        // Scan to top-level `;` or `{` (respecting quotes, escapes, `()`, `[]`).
+        let item_start = i
+        let pdepth: u32 = 0
+        let bdepth: u32 = 0
+        let quote: u8 = 0
+        while i < n {
+            let ch = body.byte(i)
+            if quote != 0 {
+                if ch == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if ch == quote { quote = 0 }
+                i += 1
+                continue
+            }
+            if ch == '"' || ch == '\'' {
+                quote = ch
+            } else if ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            } else if ch == '(' {
+                pdepth += 1
+            } else if ch == ')' && pdepth > 0 {
+                pdepth -= 1
+            } else if ch == '[' {
+                bdepth += 1
+            } else if ch == ']' && bdepth > 0 {
+                bdepth -= 1
+            } else if pdepth == 0 && bdepth == 0 && (ch == ';' || ch == '{') {
+                break
+            }
+            i += 1
+        }
+
+        if i < n && body.byte(i) == '{' {
+            if !pending_decls.is_empty() {
+                let flushed = std.mem.replace(mut pending_decls, [])
+                push_parsed_rule(parent_sels, move flushed, layer_prefix, container_queries, mut rules)
+            }
+            let sv: view str = body[item_start..i]
+            let nested_sel = trim_css(sv.to_owned())
+            let close_pos = find_matching_delim(body, i, '{', '}') ?? n
+            let nbv: view str = body[(i + 1)..close_pos]
+            let nested_body = nbv.to_owned()
+            i = if close_pos < n { close_pos + 1 } else { n }
+            let desugared = desugar_nested_selectors(parent_sels, nested_sel)
+            if !desugared.is_empty() {
+                parse_style_rule_body(
+                    nested_body,
+                    desugared,
+                    media,
+                    layer_prefix,
+                    container_queries,
+                    depth + 1,
+                    mut anon_counter,
+                    mut layer_decls,
+                    mut rules,
+                    mut font_faces,
+                )
+            }
+        } else {
+            let dv: view str = body[item_start..i]
+            let decls = parse_declarations_clean(dv.to_owned())
+            for d in move decls {
+                pending_decls.push(move d)
+            }
+            if i < n && body.byte(i) == ';' { i += 1 }
+        }
+    }
+
+    if !pending_decls.is_empty() {
+        push_parsed_rule(parent_sels, move pending_decls, layer_prefix, container_queries, mut rules)
+    }
+}
+
 priv fn parse_stylesheet_inner(
     cleaned: str,
     media: MediaContext,
     layer_prefix: Vec<str>,
+    container_queries: Vec<ContainerQuery>,
     mut anon_counter: u64,
     mut layer_decls: Vec<Vec<str>>,
     mut rules: Vec<Rule>,
@@ -1618,6 +3028,28 @@ priv fn parse_stylesheet_inner(
                                 inner_v.to_owned(),
                                 media,
                                 np,
+                                container_queries,
+                                mut anon_counter,
+                                mut layer_decls,
+                                mut rules,
+                                mut font_faces,
+                            )
+                        }
+                    }
+                } else if header.starts_with("@container") && header.len() > 10
+                    && (is_ws(header.byte(10)) || header.byte(10) == '(')
+                {
+                    let qv: view str = header_raw[10..]
+                    if parse_container_query_header(qv.to_owned()) is .Some(cq) {
+                        let next_cqs = container_queries.clone()
+                        next_cqs.push(move cq)
+                        if block_start < close_pos {
+                            let inner_v: view str = cleaned[block_start..close_pos]
+                            parse_stylesheet_inner(
+                                inner_v.to_owned(),
+                                media,
+                                layer_prefix,
+                                next_cqs,
                                 mut anon_counter,
                                 mut layer_decls,
                                 mut rules,
@@ -1647,6 +3079,7 @@ priv fn parse_stylesheet_inner(
                             inner_v.to_owned(),
                             media,
                             layer_prefix,
+                            container_queries,
                             mut anon_counter,
                             mut layer_decls,
                             mut rules,
@@ -1669,50 +3102,27 @@ priv fn parse_stylesheet_inner(
         let decl_text = dv.to_owned()
         i = if close_pos < n { close_pos + 1 } else { n }
 
-        let selectors: Vec<ComplexSelector> = []
         let sel_parts = split_top_level(sel_text, ',')
+        let clean_sels: Vec<str> = []
         for sp in sel_parts {
-            if parse_complex_selector(sp, 0) is .Some(cs) {
-                selectors.push(move cs)
+            let trimmed = trim_css(sp)
+            if !trimmed.is_empty() {
+                clean_sels.push(move trimmed)
             }
         }
-        let decls = parse_declarations(decl_text)
-        if !selectors.is_empty() && !decls.is_empty() {
-            let has_normal = false
-            let has_important = false
-            let has_custom_props = false
-            let has_font_or_scheme = false
-            let has_revert_ambiguous = false
-            let has_simple_var = false
-            for d in decls {
-                if d.important { has_important = true }
-                if d.property.starts_with("--") {
-                    has_custom_props = true
-                } else {
-                    if !d.important { has_normal = true }
-                    let p = d.property
-                    if p == "font-size" || p == "font" || p == "color-scheme" || p == "all" {
-                        has_font_or_scheme = true
-                    }
-                    let rk = decl_revert_kind(d.value)
-                    if rk == 2 {
-                        has_revert_ambiguous = true
-                    } else if rk == 1 {
-                        has_simple_var = true
-                    }
-                }
-            }
-            rules.push(Rule {
-                selectors: move selectors
-                declarations: move decls
-                layer_path: layer_prefix.clone()
-                has_normal
-                has_important
-                has_custom_props
-                has_font_or_scheme
-                has_revert_ambiguous
-                has_simple_var
-            })
+        if !clean_sels.is_empty() {
+            parse_style_rule_body(
+                decl_text,
+                clean_sels,
+                media,
+                layer_prefix,
+                container_queries,
+                0,
+                mut anon_counter,
+                mut layer_decls,
+                mut rules,
+                mut font_faces,
+            )
         }
     }
 }
@@ -1730,6 +3140,7 @@ pub fn parse_stylesheet_with_context(css: str, media: MediaContext) -> Styleshee
     parse_stylesheet_inner(
         cleaned,
         media,
+        [],
         [],
         mut anon_counter,
         mut layer_decls,
@@ -1866,7 +3277,7 @@ priv fn compute_simple_specificity(s: SimpleSelector) -> Specificity {
                     tag: inner.spec_tag
                 })
             }
-            .Where(_) => {}
+            .Where(_) | .TopLevelNesting => {}
         }
     }
     spec
@@ -1930,26 +3341,38 @@ priv struct IdentParsed {
 }
 
 priv fn parse_css_ident(s: str, start: u64) -> Option<IdentParsed> {
-    let n = s.len()
+    let b: [u8] = s
+    let n = b.len()
     let i = start
-    let out = std.bytes.Bytes.new()
-    let got_any = false
-    while i < n {
-        let ch = s.byte(i)
-        if ch == '\\' {
-            let .Some(ni) = decode_css_escape_into(s, i, mut out) else { break }
-            i = ni
-            got_any = true
-        } else if is_ident_char(ch) {
-            out.push_byte(ch)
-            i += 1
-            got_any = true
-        } else {
-            break
-        }
+    while i < n && is_ident_char(b[i]) {
+        i += 1
     }
-    if !got_any { return .None }
-    .Some(IdentParsed { value: out.to_str() ?? "", next_i: i })
+    if i < n && b[i] == '\\' {
+        let out = std.bytes.Bytes.with_capacity(16)
+        for k in start..i {
+            out.push_byte(b[k])
+        }
+        let got_any = i > start
+        while i < n {
+            let ch = b[i]
+            if ch == '\\' {
+                let .Some(ni) = decode_css_escape_into(s, i, mut out) else { break }
+                i = ni
+                got_any = true
+            } else if is_ident_char(ch) {
+                out.push_byte(ch)
+                i += 1
+                got_any = true
+            } else {
+                break
+            }
+        }
+        if !got_any { return .None }
+        return .Some(IdentParsed { value: out.to_str() ?? "", next_i: i })
+    }
+    if i == start { return .None }
+    let v: view str = s[start..i]
+    .Some(IdentParsed { value: v.to_owned(), next_i: i })
 }
 
 priv fn unquote_css_string(raw: str) -> str {
@@ -2282,8 +3705,12 @@ priv fn parse_compound_selector(
     let pseudo_element: PseudoElement = .None
     let matched_any = false
 
-    // Type / universal selector with optional CSS namespace prefix (`*|*`, `*|div`, `|*`, `|div`).
-    if i < n && s.byte(i) == '*' {
+    // Type / universal selector with optional CSS namespace prefix (`*|*`, `*|div`, `|*`, `|div`) or top-level `&`.
+    if i < n && s.byte(i) == '&' {
+        i += 1
+        pseudos.push(.TopLevelNesting)
+        matched_any = true
+    } else if i < n && s.byte(i) == '*' {
         if i + 1 < n && s.byte(i + 1) == '|' {
             i += 2
             if i >= n { return .None }
@@ -2332,7 +3759,11 @@ priv fn parse_compound_selector(
     while i < n {
         let ch = s.byte(i)
         if is_ws(ch) || ch == '>' || ch == '+' || ch == '~' { break }
-        if ch == '#' {
+        if ch == '&' {
+            i += 1
+            pseudos.push(.TopLevelNesting)
+            matched_any = true
+        } else if ch == '#' {
             let .Some(parsed_id) = parse_css_ident(s, i + 1) else { return .None }
             ids.push(move parsed_id.value)
             i = parsed_id.next_i
@@ -2698,10 +4129,11 @@ priv fn is_html_namespace(ns: str) -> bool {
 }
 
 priv fn tag_matches_element(el: html.ElementData, wanted: str) -> bool {
+    if el.tag == wanted { return true }
     if is_html_namespace(el.r#namespace) {
         html.eq_ignore_ascii_case(el.tag, wanted)
     } else {
-        el.tag == wanted
+        false
     }
 }
 
@@ -4118,7 +5550,7 @@ priv fn pseudo_matches_ctx(
     }
     match p {
         .Root => is_root_element(dom, id)
-        .Scope => match ctx.scope_id {
+        .Scope | .TopLevelNesting => match ctx.scope_id {
             .Some(sid) => id == sid
             .None => is_root_element(dom, id)
         }
@@ -4356,6 +5788,71 @@ priv fn selector_matches_at_ctx(
             let sib = prev_element_sibling(dom, id)
             while sib is .Some(s) {
                 if selector_matches_at_ctx(dom, s, parts, prev_idx, ctx) { return true }
+                sib = prev_element_sibling(dom, s)
+            }
+            false
+        }
+    }
+}
+
+priv fn selector_matches_skip_rightmost_ctx(
+    dom: html.Arena,
+    id: html.NodeId,
+    sel: ComplexSelector,
+    ctx: MatchCtx,
+) -> bool {
+    let n = sel.parts.len()
+    if n <= 1 { return true }
+    let idx = n - 1
+    let comb = sel.parts[idx].comb ?? .Descendant
+    let prev_idx = idx - 1
+    match comb {
+        .Child => {
+            let .Some(parent) = dom.nodes[id.index()].parent else { return false }
+            if ctx.shadow_root == .Some(parent) {
+                let .Some(host_id) = ctx.shadow_host else { return false }
+                let host_ctx = MatchCtx {
+                    scope_id: ctx.scope_id
+                    shadow_root: ctx.shadow_root
+                    shadow_host: ctx.shadow_host
+                    featureless_host: true
+                    in_featureless_not: false
+                }
+                return selector_matches_at_ctx(dom, host_id, sel.parts, prev_idx, host_ctx)
+            }
+            selector_matches_at_ctx(dom, parent, sel.parts, prev_idx, ctx)
+        }
+        .Descendant => {
+            let anc = dom.nodes[id.index()].parent
+            while anc is .Some(a) {
+                if ctx.shadow_root == .Some(a) {
+                    if ctx.shadow_host is .Some(host_id) {
+                        let host_ctx = MatchCtx {
+                            scope_id: ctx.scope_id
+                            shadow_root: ctx.shadow_root
+                            shadow_host: ctx.shadow_host
+                            featureless_host: true
+                            in_featureless_not: false
+                        }
+                        if selector_matches_at_ctx(dom, host_id, sel.parts, prev_idx, host_ctx) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                if selector_matches_at_ctx(dom, a, sel.parts, prev_idx, ctx) { return true }
+                anc = dom.nodes[a.index()].parent
+            }
+            false
+        }
+        .AdjacentSibling => {
+            let .Some(prev) = prev_element_sibling(dom, id) else { return false }
+            selector_matches_at_ctx(dom, prev, sel.parts, prev_idx, ctx)
+        }
+        .GeneralSibling => {
+            let sib = prev_element_sibling(dom, id)
+            while sib is .Some(s) {
+                if selector_matches_at_ctx(dom, s, sel.parts, prev_idx, ctx) { return true }
                 sib = prev_element_sibling(dom, s)
             }
             false
@@ -5250,6 +6747,7 @@ priv fn resolve_element_vars(
     matched_normal: Vec<MatchedRule>,
     matched_outer_imp: Vec<MatchedRule>,
     matched_shadow_imp: Vec<MatchedRule>,
+    outer_unlayered_rank: u32,
     inline_decls: Vec<Declaration>,
     outer_sheets: Vec<Stylesheet>,
     shadow_sheets: Vec<Stylesheet>,
@@ -5296,8 +6794,24 @@ priv fn resolve_element_vars(
         )
     }
 
+    let has_imp_inline = for d in inline_decls {
+        if d.important && d.property.starts_with("--") { break true }
+    } else {
+        false
+    }
+
+    // CSS Cascade Level 5: unlayered `!important` -> inline `!important` -> layered `!important` (high->low).
     cur_bucket = .None
+    let applied_inline_imp = false
     for mr in matched_outer_imp {
+        if has_imp_inline && !applied_inline_imp && mr.layer_rank < outer_unlayered_rank {
+            prev_layer = raw_vars.clone()
+            apply_element_var_decls(
+                inline_decls, true, mut raw_vars, prev_layer, parent_vars,
+                mut prev_layer_for_prop, mut touched,
+            )
+            applied_inline_imp = true
+        }
         if (mr.rule_flags & 4u8) == 0 { continue }
         let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
         if cur_bucket != .Some(b) {
@@ -5310,12 +6824,7 @@ priv fn resolve_element_vars(
         )
     }
 
-    let has_imp_inline = for d in inline_decls {
-        if d.important && d.property.starts_with("--") { break true }
-    } else {
-        false
-    }
-    if has_imp_inline {
+    if has_imp_inline && !applied_inline_imp {
         prev_layer = raw_vars.clone()
         apply_element_var_decls(
             inline_decls, true, mut raw_vars, prev_layer, parent_vars,
@@ -6165,6 +7674,10 @@ priv enum FastBucketKind {
     None
     Always
     HtmlTag
+    SkipRightmost
+    HtmlTagSkipRightmost
+    CheckTagOnly
+    CheckTagSkipRightmost
 }
 
 @derive(Copy)
@@ -6192,6 +7705,7 @@ priv fn pack_rule_flags(r: Rule) -> u8 {
     if r.has_font_or_scheme { f = f | 8u8 }
     if r.has_revert_ambiguous { f = f | 16u8 }
     if r.has_simple_var { f = f | 32u8 }
+    if r.has_container_query { f = f | 64u8 }
     f
 }
 
@@ -6328,32 +7842,30 @@ priv fn index_selector_rightmost(
     let anc_bloom = compute_selector_ancestor_bloom(sel)
 
     if !rightmost.ids.is_empty() {
-        if is_single_part
-            && rightmost.tag.is_none()
+        if rightmost.tag.is_none()
             && rightmost.ids.len() == 1
             && rightmost.classes.is_empty()
             && rightmost.attrs.is_empty()
             && rightmost.pseudos.is_empty()
         {
-            fast = .Always
+            fast = if is_single_part { .Always } else { .SkipRightmost }
         }
         id_buckets.push_entry(rightmost.ids[0].clone(), eidx)
     } else if !rightmost.classes.is_empty() {
-        if is_single_part
-            && rightmost.tag.is_none()
-            && rightmost.classes.len() == 1
+        if rightmost.classes.len() == 1
             && rightmost.attrs.is_empty()
             && rightmost.pseudos.is_empty()
         {
-            fast = .Always
+            if rightmost.tag.is_none() {
+                fast = if is_single_part { .Always } else { .SkipRightmost }
+            } else {
+                fast = if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
+            }
         }
         class_buckets.push_entry(rightmost.classes[rightmost.classes.len() - 1].clone(), eidx)
     } else if rightmost.tag is .Some(t) {
-        if is_single_part
-            && rightmost.attrs.is_empty()
-            && rightmost.pseudos.is_empty()
-        {
-            fast = .HtmlTag
+        if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
+            fast = if is_single_part { .HtmlTag } else { .HtmlTagSkipRightmost }
         }
         let key_tag = ascii_lower_fast(t)
         tag_buckets.push_entry(move key_tag, eidx)
@@ -6485,6 +7997,8 @@ priv fn eval_index_bucket(
     bucket: Vec<u32>,
     context_rank: u8,
     match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
     allow_fast: bool,
     mut matched: Vec<MatchedRule>,
     mut matched_before: Vec<MatchedRule>,
@@ -6498,6 +8012,11 @@ priv fn eval_index_bucket(
         }
         let si = entry.sheet_idx.to_u64()
         let ri = entry.rule_idx.to_u64()
+        if (entry.rule_flags & 64u8) != 0 {
+            if !eval_container_queries(sheets[si].rules[ri].container_queries, containers, media) {
+                continue
+            }
+        }
         let is_match = if allow_fast {
             match entry.fast {
                 .Always => true
@@ -6505,6 +8024,42 @@ priv fn eval_index_bucket(
                     true
                 } else {
                     selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+                }
+                .SkipRightmost => selector_matches_skip_rightmost_ctx(
+                    dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+                )
+                .HtmlTagSkipRightmost => if is_html_ns {
+                    selector_matches_skip_rightmost_ctx(
+                        dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+                    )
+                } else {
+                    selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+                }
+                .CheckTagOnly => {
+                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
+                    if dom.nodes[id.index()].kind is .Element(el) {
+                        if sel.parts[0].simple.tag is .Some(t) {
+                            tag_matches_element(el, t)
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .CheckTagSkipRightmost => {
+                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
+                    let last_p = sel.parts.len() - 1
+                    let tag_ok = if dom.nodes[id.index()].kind is .Element(el) {
+                        if sel.parts[last_p].simple.tag is .Some(t) {
+                            tag_matches_element(el, t)
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                    tag_ok && selector_matches_skip_rightmost_ctx(dom, id, sel, match_ctx)
                 }
                 .None => selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
             }
@@ -6540,6 +8095,8 @@ priv fn match_index_for_host(
     index: RuleIndex,
     context_rank: u8,
     match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
     mut matched: Vec<MatchedRule>,
     mut matched_before: Vec<MatchedRule>,
     mut matched_after: Vec<MatchedRule>,
@@ -6547,7 +8104,8 @@ priv fn match_index_for_host(
 ) {
     if index.host_bucket.is_empty() { return }
     eval_index_bucket(
-        dom, id, false, std.u64.MAX, sheets, index, index.host_bucket, context_rank, match_ctx, false,
+        dom, id, false, std.u64.MAX, sheets, index, index.host_bucket, context_rank, match_ctx,
+        containers, media, false,
         mut matched, mut matched_before, mut matched_after, mut matched_first_line,
     )
 }
@@ -6563,27 +8121,38 @@ priv fn match_index_for_element(
     index: RuleIndex,
     context_rank: u8,
     match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
     mut seen_spans: Vec<(u64, u64)>,
     mut matched: Vec<MatchedRule>,
     mut matched_before: Vec<MatchedRule>,
     mut matched_after: Vec<MatchedRule>,
     mut matched_first_line: Vec<MatchedRule>,
 ) -> u64 {
-    let self_bloom = bloom_bits_str('t', el.tag, true)
-    if id_attr_idx is .Some(ii) {
-        self_bloom = self_bloom | bloom_bits_str('#', el.attrs[ii].value, false)
+    let need_bloom = dom.nodes[id.index()].first_child.is_some()
+    let self_bloom: u64 = if need_bloom {
+        let sb = bloom_bits_str('t', el.tag, true)
+        if id_attr_idx is .Some(ii) {
+            sb | bloom_bits_str('#', el.attrs[ii].value, false)
+        } else {
+            sb
+        }
+    } else {
+        0u64
     }
     if index.entries.is_empty() {
-        if class_attr_idx is .Some(ci) {
-            let cb: [u8] = el.attrs[ci].value
-            let cn = cb.len()
-            let k: u64 = 0
-            while k < cn {
-                while k < cn && is_ws(cb[k]) { k += 1 }
-                if k >= cn { break }
-                let start = k
-                while k < cn && !is_ws(cb[k]) { k += 1 }
-                self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+        if need_bloom {
+            if class_attr_idx is .Some(ci) {
+                let cb: [u8] = el.attrs[ci].value
+                let cn = cb.len()
+                let k: u64 = 0
+                while k < cn {
+                    while k < cn && is_ws(cb[k]) { k += 1 }
+                    if k >= cn { break }
+                    let start = k
+                    while k < cn && !is_ws(cb[k]) { k += 1 }
+                    self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+                }
             }
         }
         return self_bloom
@@ -6595,7 +8164,8 @@ priv fn match_index_for_element(
         if id_attr_idx is .Some(ii) {
             if index.id_buckets.get_view_str(el.attrs[ii].value) is .Some(bucket) {
                 eval_index_bucket(
-                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
                     mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                 )
             }
@@ -6615,7 +8185,9 @@ priv fn match_index_for_element(
             if k >= cn { break }
             let start = k
             while k < cn && !is_ws(cb[k]) { k += 1 }
-            self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+            if need_bloom {
+                self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+            }
             if has_cls_buckets {
                 let dup = for si in 0..seen_spans.len() {
                     let sp = seen_spans[si]
@@ -6635,7 +8207,8 @@ priv fn match_index_for_element(
                 let tok: view str = raw_cls[start..k]
                 if index.class_buckets.get_view_str(tok) is .Some(bucket) {
                     eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
                         mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                     )
                 }
@@ -6648,7 +8221,8 @@ priv fn match_index_for_element(
         if !has_ascii_upper(el.tag) {
             if index.tag_buckets.get_view_str(el.tag) is .Some(bucket) {
                 eval_index_bucket(
-                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
                     mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                 )
             }
@@ -6656,7 +8230,8 @@ priv fn match_index_for_element(
             let ltag = html.ascii_lower(el.tag)
             if index.tag_buckets.get_view_str(ltag) is .Some(bucket) {
                 eval_index_bucket(
-                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
                     mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                 )
             }
@@ -6676,7 +8251,8 @@ priv fn match_index_for_element(
             if !has_ascii_upper(aname) {
                 if index.attr_buckets.get_view_str(aname) is .Some(bucket) {
                     eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
                         mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                     )
                 }
@@ -6684,7 +8260,8 @@ priv fn match_index_for_element(
                 let lname = html.ascii_lower(aname)
                 if index.attr_buckets.get_view_str(lname) is .Some(bucket) {
                     eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx, true,
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
                         mut matched, mut matched_before, mut matched_after, mut matched_first_line,
                     )
                 }
@@ -6695,7 +8272,8 @@ priv fn match_index_for_element(
     // 5. `:root` bucket
     if !index.root_bucket.is_empty() && is_root_element(dom, id) {
         eval_index_bucket(
-            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.root_bucket, context_rank, match_ctx, true,
+            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.root_bucket, context_rank, match_ctx,
+            containers, media, true,
             mut matched, mut matched_before, mut matched_after, mut matched_first_line,
         )
     }
@@ -6703,7 +8281,8 @@ priv fn match_index_for_element(
     // 6. Universal / complex pseudo bucket
     if !index.universal_bucket.is_empty() {
         eval_index_bucket(
-            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.universal_bucket, context_rank, match_ctx, true,
+            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.universal_bucket, context_rank, match_ctx,
+            containers, media, true,
             mut matched, mut matched_before, mut matched_after, mut matched_first_line,
         )
     }
@@ -6716,12 +8295,14 @@ priv struct ScopeStackItem {
     ancestor_bloom: u64
     from_start: i64
     from_end: i64
+    container_depth: u32 = 0
 }
 
 priv fn push_children_with_sib_indices(
     dom: html.Arena,
     parent_idx: u64,
     child_bloom: u64,
+    child_container_depth: u32,
     mut stack: Vec<ScopeStackItem>,
 ) {
     let push_start = stack.len()
@@ -6739,6 +8320,7 @@ priv fn push_children_with_sib_indices(
             ancestor_bloom: child_bloom
             from_start: 0
             from_end: fe
+            container_depth: child_container_depth
         })
         kcur = dom.nodes[kid.index()].prev_sibling
     }
@@ -6796,12 +8378,14 @@ pub fn match_selector_batch_indexed(
 
     let root = html.ROOT_NODE
     let stack: Vec<ScopeStackItem> = []
-    push_children_with_sib_indices(dom, root.index(), 0u64, mut stack)
+    push_children_with_sib_indices(dom, root.index(), 0u64, 0, mut stack)
     let seen_spans: Vec<(u64, u64)> = []
     let matched: Vec<MatchedRule> = []
     let dummy_b: Vec<MatchedRule> = []
     let dummy_a: Vec<MatchedRule> = []
     let dummy_f: Vec<MatchedRule> = []
+    let empty_containers: Vec<ContainerAncestor> = []
+    let default_media = MediaContext {}
 
     while !stack.is_empty() {
         let last = stack.len() - 1
@@ -6828,6 +8412,7 @@ pub fn match_selector_batch_indexed(
             matched.clear()
             let self_bloom = match_index_for_element(
                 dom, cid, el, id_idx, cls_idx, item.ancestor_bloom, sheets, index, 1, ctx,
+                empty_containers, default_media,
                 mut seen_spans, mut matched, mut dummy_b, mut dummy_a, mut dummy_f,
             )
             next_bloom = item.ancestor_bloom | self_bloom
@@ -6842,7 +8427,7 @@ pub fn match_selector_batch_indexed(
                 })
             }
         }
-        push_children_with_sib_indices(dom, cid.index(), next_bloom, mut stack)
+        push_children_with_sib_indices(dom, cid.index(), next_bloom, 0, mut stack)
     }
     out
 }
@@ -6861,6 +8446,25 @@ priv fn apply_rule_font_pass(
     mut cs: ColorScheme,
     mut ctx: ApplyContext,
 ) {
+    let n = rule.declarations.len()
+    if rule.fast_decls.len() == n {
+        for i in 0..n {
+            let fe = rule.fast_decls[i]
+            if fe.important == only_imp && !fe.is_custom {
+                match fe.fd {
+                    .FontSize(px) => { fs_st.font_size = px }
+                    .Fallback => {
+                        apply_font_pass_decl(
+                            rule.declarations[i], vars, parent_style, ua_st, prev_fs, palette,
+                            parent_cs, prev_cs, mut fs_st, mut cs, mut ctx,
+                        )
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return
+    }
     for d in rule.declarations {
         if d.important == only_imp && !d.property.starts_with("--") {
             apply_font_pass_decl(
@@ -6886,6 +8490,21 @@ priv fn apply_rule_decls(
     mut ctx: ApplyContext,
     mut var_buf: std.bytes.Bytes,
 ) {
+    let n = rule.declarations.len()
+    if rule.fast_decls.len() == n {
+        for i in 0..n {
+            let fe = rule.fast_decls[i]
+            if fe.important == only_imp && !fe.is_custom {
+                if !apply_fast_decl(fe.fd, mut st, mut el_meta, mut ctx) {
+                    apply_decl_full(
+                        rule.declarations[i], vars, parent_style, ua_st, prev_st, palette,
+                        parent_meta, prev_meta, mut st, mut el_meta, mut ctx, mut var_buf,
+                    )
+                }
+            }
+        }
+        return
+    }
     for d in rule.declarations {
         if d.important == only_imp && !d.property.starts_with("--") {
             apply_decl_full(
@@ -6907,7 +8526,9 @@ priv fn compute_element_style(
     own_sr: Option<html.NodeId>,
     sheets: Vec<Stylesheet>,
     scope_index: RuleIndex,
+    outer_unlayered_rank: u32,
     scope_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
     palette: Palette,
     media: MediaContext,
     empty_meta: NodeColorMeta,
@@ -6937,11 +8558,11 @@ priv fn compute_element_style(
     let style_attr_idx: Option<u64> = .None
     for ai in 0..el.attrs.len() {
         let an = el.attrs[ai].name
-        if id_attr_idx.is_none() && (an == "id" || html.eq_ignore_ascii_case(an, "id")) {
-            id_attr_idx = .Some(ai)
-        } else if class_attr_idx.is_none() && (an == "class" || html.eq_ignore_ascii_case(an, "class")) {
+        if class_attr_idx.is_none() && (an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class"))) {
             class_attr_idx = .Some(ai)
-        } else if style_attr_idx.is_none() && (an == "style" || html.eq_ignore_ascii_case(an, "style")) {
+        } else if id_attr_idx.is_none() && (an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id"))) {
+            id_attr_idx = .Some(ai)
+        } else if style_attr_idx.is_none() && (an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style"))) {
             style_attr_idx = .Some(ai)
         }
     }
@@ -6968,7 +8589,7 @@ priv fn compute_element_style(
                 in_featureless_not: false
             }
             match_index_for_host(
-                dom, id, sr_sheets, sr_index, 0, host_ctx,
+                dom, id, sr_sheets, sr_index, 0, host_ctx, containers, media,
                 mut matched, mut matched_before, mut matched_after, mut matched_first_line,
             )
         }
@@ -6987,6 +8608,7 @@ priv fn compute_element_style(
     }
     let self_bloom = match_index_for_element(
         dom, id, el, id_attr_idx, class_attr_idx, item.ancestor_bloom, sheets, scope_index, 1, el_scope_ctx,
+        containers, media,
         mut seen_spans, mut matched, mut matched_before, mut matched_after, mut matched_first_line,
     )
     next_bloom = item.ancestor_bloom | self_bloom
@@ -6994,6 +8616,20 @@ priv fn compute_element_style(
     let inline_decls: Vec<Declaration> = match style_attr_idx {
         .Some(si) => parse_declarations(el.attrs[si].value)
         .None => []
+    }
+
+    if matched.is_empty()
+        && inline_decls.is_empty()
+        && matched_before.is_empty()
+        && matched_after.is_empty()
+        && matched_first_line.is_empty()
+    {
+        el_var_id = parent_var_id
+        el_meta.color_scheme = parent_meta.color_scheme
+        if is_root_element(dom, id) && el.tag == "html" {
+            root_font = ua_st.font_size
+        }
+        return move ua_st
     }
 
     // Scan matched rule flags & inline decls once (zero Rule indexing or cloning!).
@@ -7037,13 +8673,34 @@ priv fn compute_element_style(
     }
 
     if matched.len() > 1 {
-        matched.sort_by { a, b => compare_matched_normal(a, b) }
+        let unsorted = for i in 1..matched.len() {
+            if compare_matched_normal(matched[i - 1], matched[i]) == .Greater { break true }
+        } else {
+            false
+        }
+        if unsorted {
+            matched.sort_by { a, b => compare_matched_normal(a, b) }
+        }
     }
     if matched_outer_imp.len() > 1 {
-        matched_outer_imp.sort_by { a, b => compare_matched_important(a, b) }
+        let unsorted = for i in 1..matched_outer_imp.len() {
+            if compare_matched_important(matched_outer_imp[i - 1], matched_outer_imp[i]) == .Greater { break true }
+        } else {
+            false
+        }
+        if unsorted {
+            matched_outer_imp.sort_by { a, b => compare_matched_important(a, b) }
+        }
     }
     if matched_shadow_imp.len() > 1 {
-        matched_shadow_imp.sort_by { a, b => compare_matched_important(a, b) }
+        let unsorted = for i in 1..matched_shadow_imp.len() {
+            if compare_matched_important(matched_shadow_imp[i - 1], matched_shadow_imp[i]) == .Greater { break true }
+        } else {
+            false
+        }
+        if unsorted {
+            matched_shadow_imp.sort_by { a, b => compare_matched_important(a, b) }
+        }
     }
 
     // 1. Cascade and substitute custom properties (--*) via copy-on-write pool.
@@ -7052,6 +8709,7 @@ priv fn compute_element_style(
             matched,
             matched_outer_imp,
             matched_shadow_imp,
+            outer_unlayered_rank,
             inline_decls,
             sheets,
             sr_sheets,
@@ -7127,9 +8785,23 @@ priv fn compute_element_style(
                 }
             }
         }
+        let applied_fs_inline_imp = false
         if any_important {
             cur_bucket = .None
             for mr in matched_outer_imp {
+                if has_inline_imp && !applied_fs_inline_imp && mr.layer_rank < outer_unlayered_rank {
+                    if needs_revert { prev_fs = fs_st.clone() }
+                    prev_cs = cs
+                    for d in inline_decls {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_font_pass_decl(
+                                d, var_pool[el_var_id], parent_style, ua_st, prev_fs, palette,
+                                parent_meta.color_scheme, prev_cs, mut fs_st, mut cs, mut ctx,
+                            )
+                        }
+                    }
+                    applied_fs_inline_imp = true
+                }
                 if (mr.rule_flags & 8u8) == 0 { continue }
                 let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
                 if cur_bucket != .Some(b) {
@@ -7144,7 +8816,7 @@ priv fn compute_element_style(
                 )
             }
         }
-        if has_inline_imp {
+        if has_inline_imp && !applied_fs_inline_imp {
             if needs_revert { prev_fs = fs_st.clone() }
             prev_cs = cs
             for d in inline_decls {
@@ -7225,9 +8897,23 @@ priv fn compute_element_style(
                 }
             }
         }
+        let applied_rev_inline_imp = false
         if !matched_outer_imp.is_empty() {
             cur_bucket = .None
             for mr in matched_outer_imp {
+                if has_inline_imp && !applied_rev_inline_imp && mr.layer_rank < outer_unlayered_rank {
+                    prev_st = s_rev.clone()
+                    prev_meta = el_meta.clone()
+                    for d in inline_decls {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_decl_full(
+                                d, var_pool[el_var_id], parent_style, ua_st, prev_st, palette,
+                                parent_meta, prev_meta, mut s_rev, mut el_meta, mut ctx, mut var_buf,
+                            )
+                        }
+                    }
+                    applied_rev_inline_imp = true
+                }
                 let b = CascadeBucket { ctx: mr.context_rank, layer: mr.layer_rank }
                 if cur_bucket != .Some(b) {
                     prev_st = s_rev.clone()
@@ -7241,7 +8927,7 @@ priv fn compute_element_style(
                 )
             }
         }
-        if has_inline_imp {
+        if has_inline_imp && !applied_rev_inline_imp {
             prev_st = s_rev.clone()
             prev_meta = el_meta.clone()
             for d in inline_decls {
@@ -7302,8 +8988,20 @@ priv fn compute_element_style(
                 }
             }
         }
+        let applied_fast_inline_imp = false
         if !matched_outer_imp.is_empty() {
             for mr in matched_outer_imp {
+                if has_inline_imp && !applied_fast_inline_imp && mr.layer_rank < outer_unlayered_rank {
+                    for d in inline_decls {
+                        if d.important && !d.property.starts_with("--") {
+                            apply_decl_full(
+                                d, var_pool[el_var_id], parent_style, parent_style, parent_style, palette,
+                                parent_meta, empty_meta, mut ua_st, mut el_meta, mut ctx, mut var_buf,
+                            )
+                        }
+                    }
+                    applied_fast_inline_imp = true
+                }
                 apply_rule_decls(
                     sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, parent_style, parent_style, palette, parent_meta, empty_meta,
@@ -7311,7 +9009,7 @@ priv fn compute_element_style(
                 )
             }
         }
-        if has_inline_imp {
+        if has_inline_imp && !applied_fast_inline_imp {
             for d in inline_decls {
                 if d.important && !d.property.starts_with("--") {
                     apply_decl_full(
@@ -7450,6 +9148,7 @@ priv fn resolve_tree_scope(
     let matched_first_line: Vec<MatchedRule> = []
     let seen_spans: Vec<(u64, u64)> = []
     let var_buf = std.bytes.Bytes.with_capacity(64)
+    let containers: Vec<ContainerAncestor> = []
 
     let init_bloom: u64 = if shadow_host.is_some() { std.u64.MAX } else { 0u64 }
     let stack: Vec<ScopeStackItem> = [ScopeStackItem {
@@ -7457,11 +9156,15 @@ priv fn resolve_tree_scope(
         ancestor_bloom: init_bloom
         from_start: 0
         from_end: 0
+        container_depth: 0
     }]
     while !stack.is_empty() {
         let last = stack.len() - 1
         let item = stack[last]
         stack.truncate(last)
+        if containers.len() > item.container_depth.to_u64() {
+            containers.truncate(item.container_depth.to_u64())
+        }
         let id = item.id
         let nidx = id.index()
         let next_bloom = item.ancestor_bloom
@@ -7513,7 +9216,8 @@ priv fn resolve_tree_scope(
                 if parent_idx_opt is .Some(pidx) {
                     compute_element_style(
                         dom, id, el, item, styles[pidx], node_meta[pidx], parent_var_id, own_sr,
-                        sheets, scope_index, scope_ctx, palette, media, empty_meta,
+                        sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
+                        palette, media, empty_meta,
                         mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
                         mut el_var_id, mut el_meta, mut next_bloom,
                         mut var_pool, mut var_pool_has_revert, mut seen_spans,
@@ -7523,7 +9227,8 @@ priv fn resolve_tree_scope(
                 } else {
                     compute_element_style(
                         dom, id, el, item, root_default_st, empty_meta, parent_var_id, own_sr,
-                        sheets, scope_index, scope_ctx, palette, media, empty_meta,
+                        sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
+                        palette, media, empty_meta,
                         mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
                         mut el_var_id, mut el_meta, mut next_bloom,
                         mut var_pool, mut var_pool_has_revert, mut seen_spans,
@@ -7533,6 +9238,45 @@ priv fn resolve_tree_scope(
                 }
             }
         }
+
+        if el_meta.container_type > 0 {
+            let parent_cw = if containers.is_empty() {
+                media.viewport_width
+            } else {
+                containers[containers.len() - 1].width
+            }
+            let cw = match computed.width {
+                .Some(w) => w
+                .None => match computed.width_percent {
+                    .Some(pct) => parent_cw * pct / 100.0
+                    .None => computed.max_width ?? parent_cw
+                }
+            }
+            let ch_opt: Option<f32> = if el_meta.container_type == 2 {
+                match computed.height {
+                    .Some(h) => .Some(h)
+                    .None => match computed.height_percent {
+                        .Some(pct) => .Some(media.viewport_height * pct / 100.0)
+                        .None => .Some(computed.max_height ?? media.viewport_height)
+                    }
+                }
+            } else {
+                .None
+            }
+            let cnames: Vec<str> = if el_meta.container_name.is_empty() {
+                []
+            } else {
+                split_ws_top_level(el_meta.container_name)
+            }
+            containers.push(ContainerAncestor {
+                names: move cnames
+                width: cw
+                height: ch_opt
+                is_size: el_meta.container_type == 2
+                font_size: computed.font_size
+            })
+        }
+        let child_cdepth = containers.len().to_u32()
 
         styles[nidx] = move computed
         node_var_id[nidx] = el_var_id
@@ -7560,7 +9304,9 @@ priv fn resolve_tree_scope(
             }
         }
 
-        push_children_with_sib_indices(dom, nidx, next_bloom, mut stack)
+        if dom.nodes[nidx].last_child.is_some() {
+            push_children_with_sib_indices(dom, nidx, next_bloom, child_cdepth, mut stack)
+        }
     }
 }
 
@@ -7616,128 +9362,138 @@ pub fn resolve_styles_with_context(
 
 priv fn apply_ua_defaults(el: html.ElementData, mut st: ComputedStyle, palette: Palette) {
     let tag = el.tag
-    if tag == "head" || tag == "script" || tag == "style" || tag == "noscript"
-        || tag == "template" || tag == "meta" || tag == "link" || tag == "title"
-    {
-        st.display = .None
-        return
-    }
-    if tag == "dialog" {
-        st.display = if el.attr("open").is_some() { .Block } else { .None }
-    } else if tag == "html" || tag == "body" || tag == "main" || tag == "article" || tag == "section"
-        || tag == "div" || tag == "header" || tag == "footer" || tag == "nav" || tag == "aside"
-        || tag == "figure" || tag == "figcaption" || tag == "form" || tag == "dl"
-        || tag == "details" || tag == "summary" || tag == "fieldset" || tag == "address"
-        || tag == "hgroup" || tag == "menu" || tag == "search"
-    {
-        st.display = .Block
-    } else if tag == "h1" {
-        st.display = .Block
-        st.font_size = 30.0
-        st.font_weight = .Bold
-        st.line_height = 1.25
-        st.margin = Edges { top: 6.0, right: 0.0, bottom: 14.0, left: 0.0 }
-    } else if tag == "h2" {
-        st.display = .Block
-        st.font_size = 23.0
-        st.font_weight = .Bold
-        st.line_height = 1.3
-        st.margin = Edges { top: 22.0, right: 0.0, bottom: 10.0, left: 0.0 }
-    } else if tag == "h3" {
-        st.display = .Block
-        st.font_size = 19.0
-        st.font_weight = .Bold
-        st.line_height = 1.35
-        st.margin = Edges { top: 18.0, right: 0.0, bottom: 8.0, left: 0.0 }
-    } else if tag == "h4" || tag == "h5" || tag == "h6" {
-        st.display = .Block
-        st.font_size = 16.5
-        st.font_weight = .Bold
-        st.margin = Edges { top: 14.0, right: 0.0, bottom: 6.0, left: 0.0 }
-    } else if tag == "p" {
-        st.display = .Block
-        st.margin = Edges { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 }
-    } else if tag == "ul" || tag == "ol" {
-        st.display = .Block
-        st.margin = Edges { top: 4.0, right: 0.0, bottom: 12.0, left: 0.0 }
-        st.padding = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 20.0 }
-    } else if tag == "li" {
-        st.display = .Block
-        st.margin = Edges { top: 2.0, right: 0.0, bottom: 4.0, left: 0.0 }
-    } else if tag == "blockquote" {
-        st.display = .Block
-        st.color = palette.muted
-        st.background = .Some(palette.surface)
-        st.border_color = .Some(palette.accent)
-        st.border_style = .Solid
-        st.border_left_width = 3.0
-        st.border_radius = 6.0
-        st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
-        st.padding = Edges { top: 10.0, right: 14.0, bottom: 10.0, left: 14.0 }
-    } else if tag == "pre" {
-        st.display = .Block
-        st.monospace = true
-        st.preserve_ws = true
-        st.font_size = 13.5
-        st.line_height = 1.45
-        st.background = .Some(palette.code_bg)
-        st.border_color = .Some(palette.border)
-        st.border_style = .Solid
-        st.border_width = 1.0
-        st.border_radius = 8.0
-        st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
-        st.padding = Edges.all(12.0)
-    } else if tag == "code" || tag == "kbd" || tag == "samp" || tag == "tt" {
-        st.monospace = true
-        let scaled = st.font_size * 0.9
-        st.font_size = if scaled > 12.5 { scaled } else { 12.5 }
-        if !st.preserve_ws {
+    match tag {
+        "head" | "script" | "style" | "noscript" | "template" | "meta" | "link" | "title" => {
+            st.display = .None
+            return
+        }
+        "dialog" => {
+            st.display = if el.attr("open").is_some() { .Block } else { .None }
+        }
+        "html" | "body" | "main" | "article" | "section" | "div" | "header" | "footer"
+        | "nav" | "aside" | "figure" | "figcaption" | "form" | "dl" | "details" | "summary"
+        | "fieldset" | "address" | "hgroup" | "menu" | "search" | "thead" | "tbody" | "tfoot" => {
+            st.display = .Block
+        }
+        "h1" => {
+            st.display = .Block
+            st.font_size = 30.0
+            st.font_weight = .Bold
+            st.line_height = 1.25
+            st.margin = Edges { top: 6.0, right: 0.0, bottom: 14.0, left: 0.0 }
+        }
+        "h2" => {
+            st.display = .Block
+            st.font_size = 23.0
+            st.font_weight = .Bold
+            st.line_height = 1.3
+            st.margin = Edges { top: 22.0, right: 0.0, bottom: 10.0, left: 0.0 }
+        }
+        "h3" => {
+            st.display = .Block
+            st.font_size = 19.0
+            st.font_weight = .Bold
+            st.line_height = 1.35
+            st.margin = Edges { top: 18.0, right: 0.0, bottom: 8.0, left: 0.0 }
+        }
+        "h4" | "h5" | "h6" => {
+            st.display = .Block
+            st.font_size = 16.5
+            st.font_weight = .Bold
+            st.margin = Edges { top: 14.0, right: 0.0, bottom: 6.0, left: 0.0 }
+        }
+        "p" => {
+            st.display = .Block
+            st.margin = Edges { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 }
+        }
+        "ul" | "ol" => {
+            st.display = .Block
+            st.margin = Edges { top: 4.0, right: 0.0, bottom: 12.0, left: 0.0 }
+            st.padding = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 20.0 }
+        }
+        "li" => {
+            st.display = .Block
+            st.margin = Edges { top: 2.0, right: 0.0, bottom: 4.0, left: 0.0 }
+        }
+        "blockquote" => {
+            st.display = .Block
+            st.color = palette.muted
+            st.background = .Some(palette.surface)
+            st.border_color = .Some(palette.accent)
+            st.border_style = .Solid
+            st.border_left_width = 3.0
+            st.border_radius = 6.0
+            st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
+            st.padding = Edges { top: 10.0, right: 14.0, bottom: 10.0, left: 14.0 }
+        }
+        "pre" => {
+            st.display = .Block
+            st.monospace = true
+            st.preserve_ws = true
+            st.font_size = 13.5
+            st.line_height = 1.45
             st.background = .Some(palette.code_bg)
+            st.border_color = .Some(palette.border)
+            st.border_style = .Solid
+            st.border_width = 1.0
+            st.border_radius = 8.0
+            st.margin = Edges { top: 8.0, right: 0.0, bottom: 14.0, left: 0.0 }
+            st.padding = Edges.all(12.0)
         }
-    } else if tag == "a" {
-        st.color = palette.link
-        st.underline = true
-        if el.attr("href").is_some() {
-            st.cursor_pointer = true
+        "code" | "kbd" | "samp" | "tt" => {
+            st.monospace = true
+            let scaled = st.font_size * 0.9
+            st.font_size = if scaled > 12.5 { scaled } else { 12.5 }
+            if !st.preserve_ws {
+                st.background = .Some(palette.code_bg)
+            }
         }
-    } else if tag == "s" || tag == "del" || tag == "strike" {
-        st.line_through = true
-    } else if tag == "u" || tag == "ins" {
-        st.underline = true
-    } else if tag == "strong" || tag == "b" || tag == "dt" {
-        st.font_weight = .Bold
-    } else if tag == "em" || tag == "i" || tag == "cite" {
-        st.italic = true
-    } else if tag == "hr" {
-        st.display = .Block
-        st.border_color = .Some(palette.border)
-        st.border_style = .Solid
-        st.border_width = 1.0
-        st.margin = Edges.xy(0.0, 14.0)
-    } else if tag == "table" {
-        st.display = .Block
-        st.border_color = .Some(palette.border)
-        st.border_style = .Solid
-        st.border_width = 1.0
-        st.border_radius = 8.0
-        st.margin = Edges { top: 8.0, right: 0.0, bottom: 16.0, left: 0.0 }
-    } else if tag == "thead" || tag == "tbody" || tag == "tfoot" {
-        st.display = .Block
-    } else if tag == "tr" {
-        st.display = .Flex
-        st.flex_direction = .Row
-        st.border_color = .Some(palette.border)
-    } else if tag == "th" {
-        st.display = .Block
-        st.font_weight = .Bold
-        st.background = .Some(palette.surface)
-        st.padding = Edges.xy(10.0, 7.0)
-    } else if tag == "td" {
-        st.display = .Block
-        st.padding = Edges.xy(10.0, 7.0)
-    } else if tag == "dd" {
-        st.display = .Block
-        st.padding = Edges { top: 0.0, right: 0.0, bottom: 6.0, left: 16.0 }
+        "a" => {
+            st.color = palette.link
+            st.underline = true
+            if el.attr("href").is_some() {
+                st.cursor_pointer = true
+            }
+        }
+        "s" | "del" | "strike" => { st.line_through = true }
+        "u" | "ins" => { st.underline = true }
+        "strong" | "b" | "dt" => { st.font_weight = .Bold }
+        "em" | "i" | "cite" => { st.italic = true }
+        "hr" => {
+            st.display = .Block
+            st.border_color = .Some(palette.border)
+            st.border_style = .Solid
+            st.border_width = 1.0
+            st.margin = Edges.xy(0.0, 14.0)
+        }
+        "table" => {
+            st.display = .Block
+            st.border_color = .Some(palette.border)
+            st.border_style = .Solid
+            st.border_width = 1.0
+            st.border_radius = 8.0
+            st.margin = Edges { top: 8.0, right: 0.0, bottom: 16.0, left: 0.0 }
+        }
+        "tr" => {
+            st.display = .Flex
+            st.flex_direction = .Row
+            st.border_color = .Some(palette.border)
+        }
+        "th" => {
+            st.display = .Block
+            st.font_weight = .Bold
+            st.background = .Some(palette.surface)
+            st.padding = Edges.xy(10.0, 7.0)
+        }
+        "td" => {
+            st.display = .Block
+            st.padding = Edges.xy(10.0, 7.0)
+        }
+        "dd" => {
+            st.display = .Block
+            st.padding = Edges { top: 0.0, right: 0.0, bottom: 6.0, left: 16.0 }
+        }
+        _ => {}
     }
     if !el.attrs.is_empty() {
         let dir_idx: Option<u64> = .None
@@ -8077,7 +9833,8 @@ priv fn parse_size_value(raw: str, allow_none: bool, uc: UnitCtx) -> Option<Size
 }
 
 priv fn contains_currentcolor_kw(s: str) -> bool {
-    html.ascii_lower(s).contains("currentcolor")
+    if s.len() < 12 { return false }
+    contains_ascii_ci(s, "currentcolor")
 }
 
 priv fn parse_overflow(tok: str) -> Option<Overflow> {
@@ -10037,6 +11794,35 @@ priv fn apply_declaration_resolved_lw(
             if parse_css_timing_function(items[0]) is .Some(tf) {
                 st.transition_timing = move tf
             }
+        }
+    } else if prop == "container-type" {
+        if lw == "normal" {
+            meta.container_type = 0
+        } else if lw == "inline-size" {
+            meta.container_type = 1
+        } else if lw == "size" {
+            meta.container_type = 2
+        }
+    } else if prop == "container-name" {
+        if lw == "none" {
+            meta.container_name = ""
+        } else {
+            meta.container_name = val.trim()
+        }
+    } else if prop == "container" {
+        if find_first_top_level(val, '/') is .Some(si) {
+            let nv: view str = val[0..si]
+            let ntrim = nv.to_owned().trim()
+            meta.container_name = if html.ascii_lower(ntrim) == "none" { "" } else { move ntrim }
+            let tv: view str = val[(si + 1)..]
+            let tlw = html.ascii_lower(tv.to_owned().trim())
+            if tlw == "normal" { meta.container_type = 0 }
+            else if tlw == "inline-size" { meta.container_type = 1 }
+            else if tlw == "size" { meta.container_type = 2 }
+        } else {
+            let ntrim = val.trim()
+            meta.container_name = if lw == "none" { "" } else { move ntrim }
+            meta.container_type = 0
         }
     }
 }

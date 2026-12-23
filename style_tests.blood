@@ -3963,3 +3963,298 @@ test "flex-flow order writing-mode gaps margin-auto and grid shorthand parse cle
     assert gst.grid_col_tracks.len() == 2
     assert gst.column_gap == .Some(33.0)
 }
+
+test "enforces full @layer ordering, nested a.b sublayers, anonymous layers, and inline !important precedence" {
+    let doc_html = """
+        <style>
+          @layer reset, framework, theme;
+          @layer theme.dark {
+            #t1 { color: #112233; padding-left: 10px !important; }
+            #t2 { color: #223344 !important; }
+          }
+          @layer theme {
+            /* Parent layer beats its own sublayer for normal, sublayer beats parent for !important */
+            #t1 { color: #334455; padding-left: 20px !important; }
+          }
+          @layer reset {
+            #t1 { margin-top: 5px; background-color: #aa0000 !important; }
+            #t3 { --accent: #00aa55 !important; color: var(--accent); }
+          }
+          @layer {
+            /* Anonymous layer declared after theme beats theme for normal, loses to unlayered */
+            #t4 { color: #445566; }
+          }
+          @layer {
+            /* Second anonymous layer beats first anonymous layer for normal */
+            #t4 { color: #778899; }
+          }
+          /* Unlayered beats all layers for normal, loses to any layer for !important */
+          #t2 { color: #990000 !important; }
+          #t5 { color: #008800; }
+          @layer framework {
+            #t5 { color: #880000; }
+          }
+        </style>
+        <div id="t1" style="background-color: #0000ff !important;"></div>
+        <div id="t2" style="color: #ff00ff !important;"></div>
+        <div id="t3" style="--accent: #ff0000 !important;"></div>
+        <div id="t4"></div>
+        <div id="t5"></div>
+    """
+    let dom = html.parse_html(doc_html)
+    let tree = resolve_styles(dom, Palette.light())
+    let .Some(t1) = dom.get_element_by_id("t1") else { assert false; return }
+    let .Some(t2) = dom.get_element_by_id("t2") else { assert false; return }
+    let .Some(t3) = dom.get_element_by_id("t3") else { assert false; return }
+    let .Some(t4) = dom.get_element_by_id("t4") else { assert false; return }
+    let .Some(t5) = dom.get_element_by_id("t5") else { assert false; return }
+
+    // Parent layer `theme` beats sublayer `theme.dark` for normal (`#334455`).
+    assert tree.get(t1).color == Rgba.rgb(0x33, 0x44, 0x55)
+    // Sublayer `theme.dark` beats parent `theme` for `!important` (`10px`).
+    assert tree.get(t1).padding.left == 10.0
+    // Layered `!important` (`reset`) beats inline `style="... !important"` per CSS Cascade L5!
+    assert tree.get(t1).background == .Some(Rgba.rgb(0xaa, 0x00, 0x00))
+    // Layered `!important` (`theme.dark`) beats both unlayered `!important` and inline `!important`.
+    assert tree.get(t2).color == Rgba.rgb(0x22, 0x33, 0x44)
+    // Custom properties also respect layered `!important` beating inline `!important`.
+    assert tree.get(t3).color == Rgba.rgb(0x00, 0xaa, 0x55)
+    // Later anonymous layer beats earlier anonymous layer for normal declarations.
+    assert tree.get(t4).color == Rgba.rgb(0x77, 0x88, 0x99)
+    // Unlayered normal beats layered normal even when declared earlier.
+    assert tree.get(t5).color == Rgba.rgb(0x00, 0x88, 0x00)
+}
+
+test "supports CSS Nesting Level 1 (& desugaring, relative selectors, and nested @media/@supports/@layer)" {
+    let doc_html = """
+        <style>
+          @layer nested-low, nested-high;
+          .card {
+            padding: 12px;
+            color: #111111;
+            &.active {
+              color: #008800;
+              border-radius: 6px;
+            }
+            > .title {
+              font-weight: bold;
+              font-size: 20px;
+            }
+            .meta {
+              opacity: 0.75;
+              span {
+                text-decoration: underline;
+              }
+            }
+            .dark & {
+              background-color: #121212;
+            }
+            @media (min-width: 600px) {
+              margin-top: 24px;
+              > .title {
+                padding-left: 8px;
+              }
+            }
+            @supports (display: flex) and selector(:has(> .title)) {
+              display: flex;
+            }
+            @layer nested-low {
+              margin-bottom: 4px;
+            }
+            @layer nested-high {
+              margin-bottom: 18px;
+            }
+          }
+          /* Multi-selector parent list uses :is() specificity (1,1,0) */
+          #hero, .card {
+            &.promo {
+              color: #0055ff;
+            }
+          }
+          div.card.promo {
+            color: #ff0000;
+          }
+          /* Top-level & matches :root with (0,0,0) specificity */
+          & {
+            --root-nested: #224466;
+          }
+        </style>
+        <div class="dark">
+          <div id="c1" class="card active promo">
+            <h2 id="t1" class="title">Nested Title</h2>
+            <div id="m1" class="meta"><span id="s1">Sub</span></div>
+          </div>
+        </div>
+    """
+    let dom = html.parse_html(doc_html)
+    let tree = resolve_styles_with_context(
+        dom,
+        [],
+        Palette.dark(),
+        MediaContext { viewport_width: 900.0, viewport_height: 700.0, dark_mode: true },
+    )
+    let .Some(c1) = dom.get_element_by_id("c1") else { assert false; return }
+    let .Some(t1) = dom.get_element_by_id("t1") else { assert false; return }
+    let .Some(m1) = dom.get_element_by_id("m1") else { assert false; return }
+    let .Some(s1) = dom.get_element_by_id("s1") else { assert false; return }
+
+    let cs = tree.get(c1)
+    assert cs.padding.top == 12.0
+    assert cs.border_radius == 6.0
+    assert cs.background == .Some(Rgba.rgb(0x12, 0x12, 0x12))
+    assert cs.margin.top == 24.0
+    assert cs.display == .Flex
+    // Nested @layer nested-high beats nested-low.
+    assert cs.margin.bottom == 18.0
+    // `#hero, .card { &.promo }` has specificity (1,1,0) via `:is(#hero, .card).promo`, beating `div.card.promo` (0,2,1).
+    assert cs.color == Rgba.rgb(0x00, 0x55, 0xff)
+
+    let ts = tree.get(t1)
+    assert ts.font_weight == .Bold
+    assert ts.font_size == 20.0
+    assert ts.padding.left == 8.0
+
+    assert tree.get(m1).opacity == 0.75
+    assert tree.get(s1).underline
+}
+
+test "supports @container size queries, named containers, ranges, and @supports selector lists" {
+    let doc_html = """
+        <style>
+          #outer { container: shell / size; width: 640px; height: 400px; }
+          #inner { container-type: inline-size; container-name: card; width: 280px; }
+          @container shell (min-width: 500px) and (height >= 300px) {
+            #target { background-color: #00aa44; }
+          }
+          @container card (max-width: 320px) {
+            #target { padding-left: 14px; }
+          }
+          @container (200px <= inline-size <= 300px) {
+            #target { margin-top: 9px; }
+          }
+          /* `inline-size` container cannot satisfy height query, so it skips `#inner` and matches `#outer` (`size`, 400px)! */
+          @container (block-size >= 350px) {
+            #target { border-radius: 10px; }
+          }
+          @container card (min-width: 400px) {
+            #target { padding-left: 99px; }
+          }
+          /* Nested @container inside a style rule */
+          #target {
+            @container (width < 300px) {
+              font-weight: bold;
+            }
+          }
+          @supports (display: grid) and selector(div > p, :has(> span)) {
+            #sup-ok { color: #00bb22; }
+          }
+          @supports not selector(:definitely-unknown-pseudo-xyz) {
+            #sup-not { color: #0044cc; }
+          }
+          @supports selector(:definitely-unknown-pseudo-xyz) {
+            #sup-not { color: #ff0000; }
+          }
+        </style>
+        <div id="outer">
+          <div id="inner">
+            <div id="target">Box</div>
+          </div>
+        </div>
+        <p id="sup-ok">OK</p>
+        <p id="sup-not">NOT</p>
+    """
+    let dom = html.parse_html(doc_html)
+    let tree = resolve_styles(dom, Palette.light())
+    let .Some(target) = dom.get_element_by_id("target") else { assert false; return }
+    let .Some(sup_ok) = dom.get_element_by_id("sup-ok") else { assert false; return }
+    let .Some(sup_not) = dom.get_element_by_id("sup-not") else { assert false; return }
+
+    let st = tree.get(target)
+    assert st.background == .Some(Rgba.rgb(0x00, 0xaa, 0x44))
+    assert st.padding.left == 14.0
+    assert st.margin.top == 9.0
+    assert st.border_radius == 10.0
+    assert st.font_weight == .Bold
+    assert tree.get(sup_ok).color == Rgba.rgb(0x00, 0xbb, 0x22)
+    assert tree.get(sup_not).color == Rgba.rgb(0x00, 0x44, 0xcc)
+}
+
+test "verifies Bloom-filter, RuleIndex SkipRightmost/CheckTag, and FastDecl equivalence across complex trees" {
+    let doc_html = """
+        <style>
+          main.wrap section.panel ul.list li.item { color: #123456; padding: 4px 8px; margin-right: 6px; }
+          main.wrap section.panel ul.list li.item.special { color: #654321; background-color: #eeeeee; border: 1px solid #333333; }
+          .nonexistent-anc section.panel ul.list li.item { color: #ff0000; }
+          div.box:has(> span.hit) { padding-top: 16px; }
+          ul.list > li:nth-child(2n of .pick) { font-weight: bold; }
+          :where(#huge-id, .wrap) li.item { margin-left: 2px; }
+          :is(#never, ul.list) > li.special { margin-left: 12px; }
+        </style>
+        <main class="wrap">
+          <section class="panel">
+            <div id="b1" class="box"><span class="hit">x</span></div>
+            <div id="b2" class="box"><span class="miss">y</span></div>
+            <ul class="list">
+              <li id="i1" class="item pick">One</li>
+              <li id="i2" class="item">Two</li>
+              <li id="i3" class="item pick special">Three</li>
+            </ul>
+          </section>
+        </main>
+    """
+    let dom = html.parse_html(doc_html)
+    let tree = resolve_styles(dom, Palette.light())
+    let .Some(b1) = dom.get_element_by_id("b1") else { assert false; return }
+    let .Some(b2) = dom.get_element_by_id("b2") else { assert false; return }
+    let .Some(i1) = dom.get_element_by_id("i1") else { assert false; return }
+    let .Some(i2) = dom.get_element_by_id("i2") else { assert false; return }
+    let .Some(i3) = dom.get_element_by_id("i3") else { assert false; return }
+
+    assert tree.get(b1).padding.top == 16.0
+    assert tree.get(b2).padding.top == 0.0
+
+    let s1 = tree.get(i1)
+    assert s1.color == Rgba.rgb(0x12, 0x34, 0x56)
+    assert s1.padding == Edges { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
+    assert s1.margin.right == 6.0
+    assert s1.margin.left == 2.0
+    assert s1.font_weight == .Normal
+
+    assert tree.get(i2).font_weight == .Normal
+
+    let s3 = tree.get(i3)
+    assert s3.color == Rgba.rgb(0x65, 0x43, 0x21)
+    assert s3.background == .Some(Rgba.rgb(0xee, 0xee, 0xee))
+    assert s3.border_style == .Solid
+    assert s3.border_width == 1.0
+    assert s3.border_color == .Some(Rgba.rgb(0x33, 0x33, 0x33))
+    // `:is(#never, ul.list) > li.special` has specificity (1,1,1), beating `:where(...) li.item` (0,1,1).
+    assert s3.margin.left == 12.0
+    // 2nd `.pick` child matches `:nth-child(2n of .pick)`.
+    assert s3.font_weight == .Bold
+
+    // Verify match_selector_batch_indexed matches query_selector_all identically on the same DOM.
+    let sels: Vec<str> = [
+        "main.wrap section.panel ul.list li.item",
+        "div.box:has(> span.hit)",
+        "ul.list > li:nth-child(2n of .pick)",
+        ".nonexistent-anc li.item",
+    ]
+    let batch = match_selector_batch_indexed(dom, sels)
+    for si in 0..sels.len() {
+        let .Ok(expected_ids) = query_selector_all(dom, html.ROOT_NODE, sels[si]) else {
+            assert false
+            return
+        }
+        let got_count: u64 = 0
+        for hit in batch {
+            if hit.selector_index == si {
+                got_count += 1
+                let matched_id = html.NodeId { raw: hit.dom_index.to_u32() }
+                assert expected_ids.contains(matched_id)
+            }
+        }
+        assert got_count == expected_ids.len()
+    }
+}
+
