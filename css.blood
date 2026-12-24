@@ -7718,6 +7718,199 @@ priv struct RuleIndex {
     root_bucket: Vec<u32>
     universal_bucket: Vec<u32>
     host_bucket: Vec<u32>
+    universal_blocks_sharing: bool = false
+    class_attr_blocks_sharing: bool = false
+    has_any_attr_selector: bool = false
+    has_attr_content_func: bool = false
+    has_ancestor_pseudo_or_sibling: bool = false
+    unshareable_tags: Set<str>
+    unshareable_classes: Set<str>
+}
+
+priv fn simple_has_any_attr(s: SimpleSelector) -> bool {
+    if !s.attrs.is_empty() { return true }
+    for p in s.pseudos {
+        match p {
+            .Not(list) | .Is(list) | .Where(list) => {
+                for cs in list {
+                    if selector_has_any_attr(cs) { return true }
+                }
+            }
+            .Has(rels) => {
+                for rel in rels {
+                    if selector_has_any_attr(rel.selector) { return true }
+                }
+            }
+            .HostFn(inner) | .HostContext(inner) => {
+                if selector_has_any_attr(inner) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn selector_has_any_attr(sel: ComplexSelector) -> bool {
+    for part in sel.parts {
+        if simple_has_any_attr(part.simple) { return true }
+    }
+    false
+}
+
+priv fn pseudo_blocks_sibling_share(p: PseudoClass) -> bool {
+    match p {
+        .Heading(_) | .Never => false
+        .Not(list) | .Is(list) | .Where(list) => {
+            for cs in list {
+                if selector_rightmost_blocks_sibling_share(cs) { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn selector_rightmost_blocks_sibling_share(sel: ComplexSelector) -> bool {
+    if sel.parts.is_empty() { return false }
+    let last = sel.parts.len() - 1
+    if sel.parts[last].comb is .Some(c) {
+        match c {
+            .AdjacentSibling | .GeneralSibling => return true
+            .Child | .Descendant => {}
+        }
+    }
+    for p in sel.parts[last].simple.pseudos {
+        if pseudo_blocks_sibling_share(p) { return true }
+    }
+    false
+}
+
+priv fn selector_has_ancestor_pseudo_or_sibling(sel: ComplexSelector) -> bool {
+    if sel.parts.is_empty() { return false }
+    let last = sel.parts.len() - 1
+    for k in 0..last {
+        if sel.parts[k].comb is .Some(c) {
+            match c {
+                .AdjacentSibling | .GeneralSibling => return true
+                .Child | .Descendant => {}
+            }
+        }
+        let s = sel.parts[k].simple
+        if !s.pseudos.is_empty() || !s.attrs.is_empty() { return true }
+    }
+    for p in sel.parts[last].simple.pseudos {
+        match p {
+            .Not(list) | .Is(list) | .Where(list) => {
+                for cs in list {
+                    if cs.parts.len() > 1 { return true }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rule_has_attr_content(rule: Rule) -> bool {
+    for d in rule.declarations {
+        if d.property == "content" {
+            if contains_ascii_ci(d.value, "attr(") || contains_var_call(d.value) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_element_bloom(el: html.ElementData, cls_idx_opt: Option<u64>) -> u64 {
+    let sb = bloom_bits_str('t', el.tag, true)
+    if cls_idx_opt is .Some(ci) {
+        let cb: [u8] = el.attrs[ci].value
+        let cn = cb.len()
+        let k: u64 = 0
+        while k < cn {
+            while k < cn && is_ws(cb[k]) { k += 1 }
+            if k >= cn { break }
+            let start = k
+            while k < cn && !is_ws(cb[k]) { k += 1 }
+            sb = sb | bloom_bits_bytes('.', cb, start, k, false)
+        }
+    }
+    sb
+}
+
+priv struct SiblingCacheEntry {
+    tag: str
+    class_val: str
+    ns: str
+    node_idx: u64
+    self_bloom: u64 = 0
+    has_bloom: bool = false
+}
+
+priv fn is_inert_non_class_attr(an: str) -> bool {
+    an.starts_with("data-") || an.starts_with("aria-") || an == "role"
+}
+
+priv fn check_element_shareable(
+    dom: html.Arena,
+    id: html.NodeId,
+    el: html.ElementData,
+    own_sr: Option<html.NodeId>,
+    index: RuleIndex,
+) -> Option<Option<u64>> {
+    if own_sr.is_some() || index.universal_blocks_sharing || is_root_element(dom, id) {
+        return .None
+    }
+    if !index.unshareable_tags.is_empty() {
+        if !has_ascii_upper(el.tag) {
+            if index.unshareable_tags.contains_str(el.tag) { return .None }
+        } else {
+            if index.unshareable_tags.contains_str(html.ascii_lower(el.tag)) { return .None }
+        }
+    }
+    let class_attr_idx: Option<u64> = .None
+    let nattrs = el.attrs.len()
+    if nattrs == 1 && el.attrs[0].name == "class" {
+        class_attr_idx = .Some(0)
+    } else if nattrs > 0 {
+        for ai in 0..nattrs {
+            let an = el.attrs[ai].name
+            if an == "class" {
+                if class_attr_idx.is_some() { return .None }
+                class_attr_idx = .Some(ai)
+            } else if an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id")) {
+                if !el.attrs[ai].value.is_empty() { return .None }
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+            } else if an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style")) {
+                if !el.attrs[ai].value.is_empty() { return .None }
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+            } else if has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class") {
+                return .None
+            } else {
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+                if !is_inert_non_class_attr(an) { return .None }
+            }
+        }
+    }
+    if class_attr_idx is .Some(ci) {
+        if index.class_attr_blocks_sharing { return .None }
+        if !index.unshareable_classes.is_empty() {
+            let raw_cls = el.attrs[ci].value
+            let cb: [u8] = raw_cls
+            let cn = cb.len()
+            let k: u64 = 0
+            while k < cn {
+                while k < cn && is_ws(cb[k]) { k += 1 }
+                if k >= cn { break }
+                let start = k
+                while k < cn && !is_ws(cb[k]) { k += 1 }
+                let tok: view str = raw_cls[start..k]
+                if index.unshareable_classes.contains_str(tok) { return .None }
+            }
+        }
+    }
+    .Some(class_attr_idx)
 }
 
 priv fn selector_has_top_level_never(sel: ComplexSelector) -> bool {
@@ -7809,6 +8002,12 @@ priv fn index_selector_rightmost(
     mut root_bucket: Vec<u32>,
     mut universal_bucket: Vec<u32>,
     mut host_bucket: Vec<u32>,
+    mut universal_blocks_sharing: bool,
+    mut class_attr_blocks_sharing: bool,
+    mut has_any_attr_selector: bool,
+    mut has_ancestor_pseudo_or_sibling: bool,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
 ) {
     let can_host = rightmost_can_match_host(sel)
     let has_host = rightmost_has_host_pseudo(rightmost)
@@ -7834,6 +8033,14 @@ priv fn index_selector_rightmost(
             host_bucket.push(eidx)
         }
         return
+    }
+
+    let blocks_sib = selector_rightmost_blocks_sibling_share(sel)
+    if !has_any_attr_selector && selector_has_any_attr(sel) {
+        has_any_attr_selector = true
+    }
+    if !has_ancestor_pseudo_or_sibling && selector_has_ancestor_pseudo_or_sibling(sel) {
+        has_ancestor_pseudo_or_sibling = true
     }
 
     let is_single_part = sel.parts.len() == 1
@@ -7862,19 +8069,33 @@ priv fn index_selector_rightmost(
                 fast = if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
             }
         }
-        class_buckets.push_entry(rightmost.classes[rightmost.classes.len() - 1].clone(), eidx)
+        let key_cls = rightmost.classes[rightmost.classes.len() - 1].clone()
+        if blocks_sib {
+            unshareable_classes.insert(key_cls.clone())
+        }
+        class_buckets.push_entry(move key_cls, eidx)
     } else if rightmost.tag is .Some(t) {
         if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
             fast = if is_single_part { .HtmlTag } else { .HtmlTagSkipRightmost }
         }
         let key_tag = ascii_lower_fast(t)
+        if blocks_sib {
+            unshareable_tags.insert(key_tag.clone())
+        }
         tag_buckets.push_entry(move key_tag, eidx)
     } else if !rightmost.attrs.is_empty() {
+        has_any_attr_selector = true
         let key_attr = ascii_lower_fast(rightmost.attrs[0].name)
+        if blocks_sib && key_attr == "class" {
+            class_attr_blocks_sharing = true
+        }
         attr_buckets.push_entry(move key_attr, eidx)
     } else if rightmost_has_root_pseudo(rightmost) {
         root_bucket.push(eidx)
     } else {
+        if blocks_sib {
+            universal_blocks_sharing = true
+        }
         universal_bucket.push(eidx)
     }
 
@@ -7913,8 +8134,18 @@ priv fn index_rule_selectors(
     mut root_bucket: Vec<u32>,
     mut universal_bucket: Vec<u32>,
     mut host_bucket: Vec<u32>,
+    mut universal_blocks_sharing: bool,
+    mut class_attr_blocks_sharing: bool,
+    mut has_any_attr_selector: bool,
+    mut has_attr_content_func: bool,
+    mut has_ancestor_pseudo_or_sibling: bool,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
 ) {
     let rflags = pack_rule_flags(rule)
+    if !has_attr_content_func && rule_has_attr_content(rule) {
+        has_attr_content_func = true
+    }
     let n_sels = rule.selectors.len()
     let is_multi_sel = n_sels > 1
     for sel_idx in 0..n_sels {
@@ -7928,6 +8159,9 @@ priv fn index_rule_selectors(
             rule.selectors[sel_idx], rule.selectors[sel_idx].parts[n_parts - 1].simple,
             mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
             mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
+            mut universal_blocks_sharing, mut class_attr_blocks_sharing,
+            mut has_any_attr_selector, mut has_ancestor_pseudo_or_sibling,
+            mut unshareable_tags, mut unshareable_classes,
         )
     }
 }
@@ -7941,6 +8175,13 @@ priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -
     let root_bucket: Vec<u32> = []
     let universal_bucket: Vec<u32> = []
     let host_bucket: Vec<u32> = []
+    let universal_blocks_sharing = false
+    let class_attr_blocks_sharing = false
+    let has_any_attr_selector = false
+    let has_attr_content_func = false
+    let has_ancestor_pseudo_or_sibling = false
+    let unshareable_tags: Set<str> = Set.new()
+    let unshareable_classes: Set<str> = Set.new()
 
     let order: u64 = 0
     for si in 0..sheets.len() {
@@ -7950,6 +8191,10 @@ priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -
                 si.to_u32(), ri.to_u32(), lr, sheets[si].rules[ri], mut order,
                 mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
                 mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
+                mut universal_blocks_sharing, mut class_attr_blocks_sharing,
+                mut has_any_attr_selector, mut has_attr_content_func,
+                mut has_ancestor_pseudo_or_sibling,
+                mut unshareable_tags, mut unshareable_classes,
             )
         }
     }
@@ -7963,6 +8208,13 @@ priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -
         root_bucket
         universal_bucket
         host_bucket
+        universal_blocks_sharing
+        class_attr_blocks_sharing
+        has_any_attr_selector
+        has_attr_content_func
+        has_ancestor_pseudo_or_sibling
+        unshareable_tags
+        unshareable_classes
     }
 }
 
@@ -8539,6 +8791,7 @@ priv fn compute_element_style(
     mut el_var_id: u64,
     mut el_meta: NodeColorMeta,
     mut next_bloom: u64,
+    mut out_self_bloom: u64,
     mut var_pool: Vec<Map<str, VarVal>>,
     mut var_pool_has_revert: Vec<bool>,
     mut seen_spans: Vec<(u64, u64)>,
@@ -8611,6 +8864,7 @@ priv fn compute_element_style(
         containers, media,
         mut seen_spans, mut matched, mut matched_before, mut matched_after, mut matched_first_line,
     )
+    out_self_bloom = self_bloom
     next_bloom = item.ancestor_bloom | self_bloom
 
     let inline_decls: Vec<Declaration> = match style_attr_idx {
@@ -9121,12 +9375,15 @@ priv fn resolve_tree_scope(
     palette: Palette,
     media: MediaContext,
     shadow_depth: u32,
+    enable_sib_cache: bool,
     mut root_font: f32,
     mut styles: Vec<ComputedStyle>,
     mut var_pool: Vec<Map<str, VarVal>>,
     mut var_pool_has_revert: Vec<bool>,
     mut node_var_id: Vec<u64>,
     mut node_meta: Vec<NodeColorMeta>,
+    mut node_equiv: Vec<u64>,
+    mut parent_cache_bucket: Vec<u32>,
 ) {
     if scope_root.index() >= dom.nodes.len() || shadow_depth > 16 { return }
     let scope_ctx = MatchCtx {
@@ -9139,6 +9396,7 @@ priv fn resolve_tree_scope(
     let scope_index = build_rule_index(sheets, layer_table)
     let root_default_st = ComputedStyle.root_default(palette)
     let empty_meta = NodeColorMeta {}
+    let sib_buckets: Vec<Vec<SiblingCacheEntry>> = []
 
     let matched: Vec<MatchedRule> = []
     let matched_outer_imp: Vec<MatchedRule> = []
@@ -9168,6 +9426,7 @@ priv fn resolve_tree_scope(
         let id = item.id
         let nidx = id.index()
         let next_bloom = item.ancestor_bloom
+        let el_self_bloom: u64 = 0
 
         let parent_idx_opt: Option<u64> = match dom.nodes[nidx].parent {
             .Some(p) => .Some(p.index())
@@ -9187,6 +9446,7 @@ priv fn resolve_tree_scope(
         let sr_sheets: Vec<Stylesheet> = []
         let sr_layer_table = LayerRankTable { rule_ranks: [], unlayered_rank: 0 }
         let has_sr = false
+        node_equiv[nidx] = nidx
 
         let computed = match dom.nodes[nidx].kind {
             .Document => {
@@ -9214,23 +9474,100 @@ priv fn resolve_tree_scope(
             }
             .Element(el) => {
                 if parent_idx_opt is .Some(pidx) {
-                    compute_element_style(
-                        dom, id, el, item, styles[pidx], node_meta[pidx], parent_var_id, own_sr,
-                        sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
-                        palette, media, empty_meta,
-                        mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
-                        mut el_var_id, mut el_meta, mut next_bloom,
-                        mut var_pool, mut var_pool_has_revert, mut seen_spans,
-                        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
-                        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
-                    )
+                    let share_cls_opt: Option<Option<u64>> = if enable_sib_cache {
+                        check_element_shareable(dom, id, el, own_sr, scope_index)
+                    } else {
+                        .None
+                    }
+                    if share_cls_opt is .Some(cls_idx_opt) {
+                        let p_equiv = node_equiv[pidx]
+                        let cls_str = match cls_idx_opt {
+                            .Some(ci) => el.attrs[ci].value
+                            .None => ""
+                        }
+                        let slot = parent_cache_bucket[p_equiv]
+                        let hit_ei: Option<u64> = .None
+                        if slot > 0 {
+                            let bi = (slot - 1).to_u64()
+                            let blen = sib_buckets[bi].len()
+                            for ei in 0..blen {
+                                if sib_buckets[bi][ei].tag == el.tag
+                                    && sib_buckets[bi][ei].class_val == cls_str
+                                    && sib_buckets[bi][ei].ns == el.r#namespace
+                                {
+                                    hit_ei = .Some(ei)
+                                    break
+                                }
+                            }
+                        }
+                        if hit_ei is .Some(ei) {
+                            let bi = (slot - 1).to_u64()
+                            let cached_idx = sib_buckets[bi][ei].node_idx
+                            el_var_id = node_var_id[cached_idx]
+                            el_meta = node_meta[cached_idx].clone()
+                            if !scope_index.has_ancestor_pseudo_or_sibling {
+                                node_equiv[nidx] = cached_idx
+                            }
+                            if dom.nodes[nidx].first_child.is_some() {
+                                if !sib_buckets[bi][ei].has_bloom {
+                                    sib_buckets[bi][ei].self_bloom = compute_element_bloom(el, cls_idx_opt)
+                                    sib_buckets[bi][ei].has_bloom = true
+                                }
+                                next_bloom = item.ancestor_bloom | sib_buckets[bi][ei].self_bloom
+                            }
+                            styles[cached_idx].clone()
+                        } else {
+                            let st_miss = compute_element_style(
+                                dom, id, el, item, styles[pidx], node_meta[pidx], parent_var_id, own_sr,
+                                sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
+                                palette, media, empty_meta,
+                                mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
+                                mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
+                                mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                                mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                                mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                            )
+                            let has_kids = dom.nodes[nidx].first_child.is_some()
+                            let entry = SiblingCacheEntry {
+                                tag: el.tag.clone()
+                                class_val: cls_str.clone()
+                                ns: el.r#namespace.clone()
+                                node_idx: nidx
+                                self_bloom: if has_kids { el_self_bloom } else { 0u64 }
+                                has_bloom: has_kids
+                            }
+                            if slot == 0 {
+                                if sib_buckets.len() < 512 {
+                                    sib_buckets.push([move entry])
+                                    parent_cache_bucket[p_equiv] = sib_buckets.len().to_u32()
+                                }
+                            } else {
+                                let bi = (slot - 1).to_u64()
+                                if sib_buckets[bi].len() < 16 {
+                                    sib_buckets[bi].push(move entry)
+                                }
+                            }
+                            move st_miss
+                        }
+                    } else {
+                        compute_element_style(
+                            dom, id, el, item, styles[pidx], node_meta[pidx], parent_var_id, own_sr,
+                            sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
+                            palette, media, empty_meta,
+                            mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
+                            mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
+                            mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                            mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                            mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                        )
+                    }
                 } else {
                     compute_element_style(
                         dom, id, el, item, root_default_st, empty_meta, parent_var_id, own_sr,
                         sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
                         palette, media, empty_meta,
                         mut root_font, mut sr_sheets, mut sr_layer_table, mut has_sr,
-                        mut el_var_id, mut el_meta, mut next_bloom,
+                        mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
                         mut var_pool, mut var_pool_has_revert, mut seen_spans,
                         mut matched, mut matched_outer_imp, mut matched_shadow_imp,
                         mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
@@ -9294,12 +9631,15 @@ priv fn resolve_tree_scope(
                     palette,
                     media,
                     shadow_depth + 1,
+                    enable_sib_cache,
                     mut root_font,
                     mut styles,
                     mut var_pool,
                     mut var_pool_has_revert,
                     mut node_var_id,
                     mut node_meta,
+                    mut node_equiv,
+                    mut parent_cache_bucket,
                 )
             }
         }
@@ -9310,12 +9650,12 @@ priv fn resolve_tree_scope(
     }
 }
 
-/// Resolve UA + external stylesheets + inline `<style>` + inline `style=""` cascade with an explicit `MediaContext`.
-pub fn resolve_styles_with_context(
+priv fn resolve_styles_with_context_inner(
     dom: html.Arena,
     external_sheets: Vec<str>,
     palette: Palette,
     media: MediaContext,
+    enable_sib_cache: bool,
 ) -> Tree {
     let sheets: Vec<Stylesheet> = []
     for raw in external_sheets {
@@ -9331,10 +9671,14 @@ pub fn resolve_styles_with_context(
     let styles: Vec<ComputedStyle> = Vec.with_capacity(n)
     let node_var_id: Vec<u64> = Vec.with_capacity(n)
     let node_meta: Vec<NodeColorMeta> = Vec.with_capacity(n)
-    for _ in 0..n {
+    let node_equiv: Vec<u64> = Vec.with_capacity(n)
+    let parent_cache_bucket: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
         styles.push(ComputedStyle.root_default(palette))
         node_var_id.push(0)
         node_meta.push(NodeColorMeta {})
+        node_equiv.push(i)
+        parent_cache_bucket.push(0)
     }
     let var_pool: Vec<Map<str, VarVal>> = [Map.new()]
     let var_pool_has_revert: Vec<bool> = [false]
@@ -9349,15 +9693,28 @@ pub fn resolve_styles_with_context(
         palette,
         media,
         0,
+        enable_sib_cache,
         mut root_font,
         mut styles,
         mut var_pool,
         mut var_pool_has_revert,
         mut node_var_id,
         mut node_meta,
+        mut node_equiv,
+        mut parent_cache_bucket,
     )
 
     Tree { styles }
+}
+
+/// Resolve UA + external stylesheets + inline `<style>` + inline `style=""` cascade with an explicit `MediaContext`.
+pub fn resolve_styles_with_context(
+    dom: html.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+) -> Tree {
+    resolve_styles_with_context_inner(dom, external_sheets, palette, media, true)
 }
 
 priv fn apply_ua_defaults(el: html.ElementData, mut st: ComputedStyle, palette: Palette) {
@@ -9810,6 +10167,9 @@ priv fn parse_size_value(raw: str, allow_none: bool, uc: UnitCtx) -> Option<Size
             }
             return .None
         }
+        if eval_math_percent(inner) is .Some(p) {
+            return .Some(SizeParsed { mode: .FitContent, pct: .Some(f64_max(0.0, p).to_f32()) })
+        }
         if parse_length(inner, uc) is .Some(px) {
             if px >= 0.0 {
                 return .Some(SizeParsed { mode: .FitContent, fit_limit: .Some(px) })
@@ -9825,6 +10185,9 @@ priv fn parse_size_value(raw: str, allow_none: bool, uc: UnitCtx) -> Option<Size
             }
         }
         return .None
+    }
+    if eval_math_percent(s) is .Some(p) {
+        return .Some(SizeParsed { mode: .Percent, pct: .Some(f64_max(0.0, p).to_f32()) })
     }
     if parse_length(s, uc) is .Some(px) {
         return .Some(SizeParsed { mode: .Length, px: .Some(px) })
@@ -10092,6 +10455,9 @@ priv fn parse_font_size(raw: str, uc: UnitCtx) -> Option<f32> {
         }
         return .None
     }
+    if eval_math_length_with_pct(s, uc, uc.em.to_f64()) is .Some(px) {
+        return .Some(std.num.clamp(px, 10.0, 56.0))
+    }
     if parse_length(s, uc) is .Some(px) {
         return .Some(std.num.clamp(px, 10.0, 56.0))
     }
@@ -10116,6 +10482,21 @@ priv fn parse_line_height(raw: str, font_size: f32, uc: UnitCtx) -> Option<f32> 
         let pv: view str = lw[0..(lw.len() - 1)]
         if parse_f64_css(pv.to_owned()) is .Some(pct) {
             return .Some(std.num.clamp((pct / 100.0).to_f32(), 1.0, 3.0))
+        }
+        return .None
+    }
+    if eval_math_percent(s) is .Some(pct) {
+        return .Some(std.num.clamp((pct / 100.0).to_f32(), 1.0, 3.0))
+    }
+    if is_math_func_str(s) {
+        if eval_math_typed(s, uc, .Length, .None) is .Some((val, saw_len, _)) {
+            if saw_len {
+                if font_size > 0.0 {
+                    return .Some(std.num.clamp(val.to_f32() / font_size, 1.0, 3.0))
+                }
+                return .None
+            }
+            return .Some(std.num.clamp(val.to_f32(), 1.0, 3.0))
         }
         return .None
     }
@@ -11708,6 +12089,8 @@ priv fn apply_declaration_resolved_lw(
             if parse_f64_css(pv.to_owned()) is .Some(pct) {
                 st.opacity = std.num.clamp((pct / 100.0).to_f32(), 0.0, 1.0)
             }
+        } else if eval_math_channel(val, 1.0) is .Some(op) {
+            st.opacity = std.num.clamp(op.to_f32(), 0.0, 1.0)
         } else if parse_numeric_value(val, uc) is .Some(op) {
             st.opacity = std.num.clamp(op, 0.0, 1.0)
         }
@@ -12237,6 +12620,9 @@ priv fn parse_length_or_pct(raw: str, uc: UnitCtx) -> Option<LenOrPct> {
         let .Some(p) = parse_f64_css(nv.to_owned()) else { return .None }
         return .Some(LenOrPct { px: 0.0, pct: p.to_f32() })
     }
+    if eval_math_percent(s) is .Some(p) {
+        return .Some(LenOrPct { px: 0.0, pct: p.to_f32() })
+    }
     let .Some(px) = parse_length(s, uc) else { return .None }
     .Some(LenOrPct { px, pct: 0.0 })
 }
@@ -12359,6 +12745,14 @@ priv fn parse_f64_css(raw: str) -> Option<f64> {
     .Some(v)
 }
 
+@derive(Copy, Eq)
+priv enum MathMode {
+    Length
+    Percent
+    Channel
+    Angle
+}
+
 priv struct MathParser {
     src: str
     pos: u64 = 0
@@ -12367,6 +12761,10 @@ priv struct MathParser {
     vw: f64 = 900.0
     vh: f64 = 720.0
     depth: u32 = 0
+    mode: MathMode = .Length
+    pct_ref: Option<f64> = .None
+    saw_pct: bool = false
+    saw_len: bool = false
 }
 
 priv fn mp_skip_ws(mut p: MathParser) {
@@ -12458,7 +12856,11 @@ priv fn mp_parse_primary(mut p: MathParser) -> Option<f64> {
         }
         let fv: view str = p.src[fn_start..p.pos]
         let fname = html.ascii_lower(fv.to_owned())
-        if mp_peek(p) != .Some('(') { return .None }
+        if mp_peek(p) != .Some('(') {
+            if fname == "pi" { return .Some(std.f64.PI) }
+            if fname == "e" { return .Some(2.718281828459045) }
+            return .None
+        }
         p.pos += 1
         p.depth += 1
 
@@ -12517,6 +12919,18 @@ priv fn mp_parse_primary(mut p: MathParser) -> Option<f64> {
                 break
             }
         }
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+            let epos = p.pos + 1
+            if epos < p.src.len() && (p.src.byte(epos) == '+' || p.src.byte(epos) == '-') {
+                epos += 1
+            }
+            if epos < p.src.len() && is_ascii_digit(p.src.byte(epos)) {
+                p.pos = epos
+                while p.pos < p.src.len() && is_ascii_digit(p.src.byte(p.pos)) {
+                    p.pos += 1
+                }
+            }
+        }
         let nv: view str = p.src[num_start..p.pos]
         let .Some(val) = parse_f64_css(nv.to_owned()) else { return .None }
 
@@ -12527,7 +12941,39 @@ priv fn mp_parse_primary(mut p: MathParser) -> Option<f64> {
         let uv: view str = p.src[unit_start..p.pos]
         let unit = html.ascii_lower(uv.to_owned())
         if unit.is_empty() { return .Some(val) }
-        return resolve_length_unit(val, unit, p.parent_font, p.root_font, p.vw, p.vh)
+        return match p.mode {
+            .Length => {
+                if unit == "%" {
+                    let .Some(ref_v) = p.pct_ref else { return .None }
+                    p.saw_pct = true
+                    return .Some((val / 100.0) * ref_v)
+                }
+                p.saw_len = true
+                resolve_length_unit(val, unit, p.parent_font, p.root_font, p.vw, p.vh)
+            }
+            .Percent => {
+                if unit == "%" {
+                    p.saw_pct = true
+                    return .Some(val)
+                }
+                .None
+            }
+            .Channel => {
+                if unit == "%" {
+                    p.saw_pct = true
+                    let ref_v = p.pct_ref ?? 100.0
+                    return .Some((val / 100.0) * ref_v)
+                }
+                .None
+            }
+            .Angle => {
+                if unit == "deg" { return .Some(val) }
+                if unit == "turn" { return .Some(val * 360.0) }
+                if unit == "grad" { return .Some(val * 0.9) }
+                if unit == "rad" { return .Some(val * 57.29577951308232) }
+                .None
+            }
+        }
     }
 
     .None
@@ -12562,25 +13008,78 @@ priv fn resolve_length_unit(
     .None
 }
 
-priv fn eval_math_function(raw: str, uc: UnitCtx) -> Option<f32> {
-    if !raw.contains("(") { return .None }
+priv fn is_math_func_str(raw: str) -> bool {
+    let rb: [u8] = raw
+    let span = trim_ascii_span(raw)
+    let len = span.1 - span.0
+    if len < 5 { return false }
+    let s = span.0
+    (len >= 5 && bytes_eq_ascii_ci(rb, s, s + 5, "calc("))
+        || (len >= 4 && bytes_eq_ascii_ci(rb, s, s + 4, "min("))
+        || (len >= 4 && bytes_eq_ascii_ci(rb, s, s + 4, "max("))
+        || (len >= 6 && bytes_eq_ascii_ci(rb, s, s + 6, "clamp("))
+}
+
+priv fn eval_math_typed(
+    raw: str,
+    uc: UnitCtx,
+    mode: MathMode,
+    pct_ref: Option<f64>,
+) -> Option<(f64, bool, bool)> {
+    if !is_math_func_str(raw) { return .None }
     let s = raw.trim()
-    let lw = html.ascii_lower(s)
-    let is_math = lw.starts_with("calc(") || lw.starts_with("min(")
-        || lw.starts_with("max(") || lw.starts_with("clamp(")
-    if !is_math { return .None }
     let p = MathParser {
         src: s
         parent_font: uc.em.to_f64()
         root_font: uc.rem.to_f64()
         vw: uc.vw.to_f64()
         vh: uc.vh.to_f64()
+        mode
+        pct_ref
     }
     let .Some(v) = mp_parse_primary(mut p) else { return .None }
     mp_skip_ws(mut p)
     if p.pos != p.src.len() { return .None }
-    if !(v == v) { return .None }
-    .Some(v.to_f32())
+    if !std.f64.is_finite(v) { return .None }
+    .Some((v, p.saw_len, p.saw_pct))
+}
+
+priv fn eval_math_function(raw: str, uc: UnitCtx) -> Option<f32> {
+    if eval_math_typed(raw, uc, .Length, .None) is .Some((v, _, _)) {
+        return .Some(v.to_f32())
+    }
+    .None
+}
+
+priv fn eval_math_length_with_pct(raw: str, uc: UnitCtx, pct_ref: f64) -> Option<f32> {
+    if eval_math_typed(raw, uc, .Length, .Some(pct_ref)) is .Some((v, _, _)) {
+        return .Some(v.to_f32())
+    }
+    .None
+}
+
+priv fn eval_math_percent(raw: str) -> Option<f64> {
+    let uc = UnitCtx { em: 16.0, rem: 16.0 }
+    if eval_math_typed(raw, uc, .Percent, .None) is .Some((v, _, saw_pct)) {
+        if saw_pct { return .Some(v) }
+    }
+    .None
+}
+
+priv fn eval_math_channel(raw: str, pct_ref: f64) -> Option<f64> {
+    let uc = UnitCtx { em: 16.0, rem: 16.0 }
+    if eval_math_typed(raw, uc, .Channel, .Some(pct_ref)) is .Some((v, _, _)) {
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn eval_math_angle_deg(raw: str) -> Option<f64> {
+    let uc = UnitCtx { em: 16.0, rem: 16.0 }
+    if eval_math_typed(raw, uc, .Angle, .None) is .Some((v, _, _)) {
+        return .Some(v)
+    }
+    .None
 }
 
 priv fn parse_fast_px(raw: str) -> Option<f32> {
@@ -12757,6 +13256,9 @@ priv fn split_color_args(inner: str) -> Option<ColorArgs> {
 priv fn parse_rgb_channel(tok: str, allow_none: bool) -> Option<u8> {
     let s = tok.trim()
     if allow_none && s == "none" { return .Some(0) }
+    if is_math_func_str(s) {
+        return eval_math_channel(s, 255.0).map { move v => round_u8(v) }
+    }
     if s.ends_with("%") {
         let nv: view str = s[0..(s.len() - 1)]
         let .Some(pct) = parse_f64_css(nv.to_owned()) else { return .None }
@@ -12769,6 +13271,9 @@ priv fn parse_rgb_channel(tok: str, allow_none: bool) -> Option<u8> {
 priv fn parse_alpha_channel(tok: str, allow_none: bool) -> Option<u8> {
     let s = tok.trim()
     if allow_none && s == "none" { return .Some(0) }
+    if is_math_func_str(s) {
+        return eval_math_channel(s, 1.0).map { move v => round_u8(std.num.clamp(v, 0.0, 1.0) * 255.0) }
+    }
     if s.ends_with("%") {
         let nv: view str = s[0..(s.len() - 1)]
         let .Some(pct) = parse_f64_css(nv.to_owned()) else { return .None }
@@ -13052,6 +13557,9 @@ priv fn rect_to_polar(rect: Color3) -> Color3 {
 priv fn parse_hue_deg(tok: str, allow_none: bool) -> Option<f64> {
     let s = html.ascii_lower(tok.trim())
     if allow_none && s == "none" { return .Some(0.0) }
+    if is_math_func_str(s) {
+        return eval_math_angle_deg(s)
+    }
     if s.ends_with("deg") {
         let nv: view str = s[0..(s.len() - 3)]
         return parse_f64_css(nv.to_owned())
@@ -13074,6 +13582,9 @@ priv fn parse_hue_deg(tok: str, allow_none: bool) -> Option<f64> {
 priv fn parse_percent_unit(tok: str, allow_none: bool) -> Option<f64> {
     let s = tok.trim()
     if allow_none && s == "none" { return .Some(0.0) }
+    if is_math_func_str(s) {
+        return eval_math_channel(s, 100.0).map { move v => std.num.clamp(v, 0.0, 100.0) / 100.0 }
+    }
     if s.ends_with("%") {
         let nv: view str = s[0..(s.len() - 1)]
         return parse_f64_css(nv.to_owned()).map { move v => std.num.clamp(v, 0.0, 100.0) / 100.0 }
@@ -13084,6 +13595,9 @@ priv fn parse_percent_unit(tok: str, allow_none: bool) -> Option<f64> {
 priv fn parse_scaled_channel(tok: str, pct_ref: f64, allow_none: bool) -> Option<f64> {
     let s = tok.trim()
     if allow_none && s == "none" { return .Some(0.0) }
+    if is_math_func_str(s) {
+        return eval_math_channel(s, pct_ref)
+    }
     if s.ends_with("%") {
         let nv: view str = s[0..(s.len() - 1)]
         return parse_f64_css(nv.to_owned()).map { move v => (v / 100.0) * pct_ref }
@@ -13094,6 +13608,9 @@ priv fn parse_scaled_channel(tok: str, pct_ref: f64, allow_none: bool) -> Option
 priv fn parse_alpha_f64(tok: str, allow_none: bool) -> Option<f64> {
     let s = tok.trim()
     if allow_none && s == "none" { return .Some(0.0) }
+    if is_math_func_str(s) {
+        return eval_math_channel(s, 1.0).map { move v => std.num.clamp(v, 0.0, 1.0) }
+    }
     if s.ends_with("%") {
         let nv: view str = s[0..(s.len() - 1)]
         let .Some(pct) = parse_f64_css(nv.to_owned()) else { return .None }
@@ -13143,11 +13660,10 @@ priv fn parse_hwb_func(inner: str) -> Option<Rgba> {
     let .Some(args) = split_color_args(inner) else { return .None }
     if !args.modern { return .None }
     let .Some(h_raw) = parse_hue_deg(args.c0, true) else { return .None }
-    let .Some(w) = parse_scaled_channel(args.c1, 1.0, true) else { return .None }
-    let .Some(b) = parse_scaled_channel(args.c2, 1.0, true) else { return .None }
-    // Bare numbers in HWB are in [0, 100], whereas `%` was scaled to [0, 1].
-    let w_norm = if args.c1.trim().ends_with("%") || args.c1.trim() == "none" { w } else { w / 100.0 }
-    let b_norm = if args.c2.trim().ends_with("%") || args.c2.trim() == "none" { b } else { b / 100.0 }
+    let .Some(w) = parse_scaled_channel(args.c1, 100.0, true) else { return .None }
+    let .Some(b) = parse_scaled_channel(args.c2, 100.0, true) else { return .None }
+    let w_norm = w / 100.0
+    let b_norm = b / 100.0
     let a = match args.alpha {
         .Some(at) => {
             let .Some(av) = parse_alpha_f64(at, true) else { return .None }
@@ -13200,10 +13716,6 @@ priv fn oklch_to_rgba(l: f64, c: f64, h_deg: f64, alpha: f64) -> Rgba {
     let cc = f64_max(0.0, c)
     let hn = f64_mod_pos(h_deg, 360.0)
     let al = std.num.clamp(alpha, 0.0, 1.0)
-    let expr = "oklch($lc $cc $hn / $al)"
-    if color.parse_oklch(expr) is .Some(bits) {
-        return rgba_from_packed(bits)
-    }
     lin_srgb_f64_to_rgba(oklab_to_lin_srgb(polar_to_rect(lc, cc, hn)), al)
 }
 
@@ -13269,10 +13781,7 @@ priv fn parse_color_func(inner: str) -> Option<Rgba> {
     let .Some(c2) = parse_scaled_channel(toks[3], 1.0, true) else { return .None }
     let v = Color3 { c0, c1, c2 }
     if space == "srgb" {
-        let lin = color.Transfer.Srgb.decode_rgb(
-            color.Rgb.new(v.c0.to_f32(), v.c1.to_f32(), v.c2.to_f32()),
-        )
-        return .Some(lin_srgb_rgb_to_rgba(lin, alpha))
+        return .Some(srgb_f64_to_rgba(v.c0, v.c1, v.c2, alpha))
     }
     if space == "srgb-linear" {
         return .Some(lin_srgb_f64_to_rgba(v, alpha))
@@ -13340,6 +13849,21 @@ priv struct MixStop {
     pct: Option<f64> = .None
 }
 
+priv fn parse_mix_pct_token(tok: str) -> Option<f64> {
+    let t = tok.trim()
+    if t.ends_with("%") {
+        let pv: view str = t[0..(t.len() - 1)]
+        let .Some(p) = parse_f64_css(pv.to_owned()) else { return .None }
+        return if p >= 0.0 && p <= 100.0 { .Some(p) } else { .None }
+    }
+    if is_math_func_str(t) {
+        if eval_math_percent(t) is .Some(p) {
+            return if p >= 0.0 && p <= 100.0 { .Some(p) } else { .None }
+        }
+    }
+    .None
+}
+
 priv fn parse_mix_stop(raw: str, current: Option<Rgba>, dark_mode: bool, depth: u32) -> Option<MixStop> {
     let toks = split_ws_top_level(raw.trim())
     if toks.is_empty() || toks.len() > 2 { return .None }
@@ -13357,10 +13881,8 @@ priv fn parse_mix_stop(raw: str, current: Option<Rgba>, dark_mode: bool, depth: 
     }
     let t0 = toks[0].trim()
     let t1 = toks[1].trim()
-    if t0.ends_with("%") && !t1.ends_with("%") {
-        let pv: view str = t0[0..(t0.len() - 1)]
-        let .Some(p) = parse_f64_css(pv.to_owned()) else { return .None }
-        if p < 0.0 || p > 100.0 { return .None }
+    if parse_mix_pct_token(t0) is .Some(p) {
+        if parse_mix_pct_token(t1).is_some() { return .None }
         let .Some(c) = parse_color_inner(t1, current, dark_mode, depth + 1) else { return .None }
         return .Some(MixStop {
             color: Fgba {
@@ -13372,10 +13894,7 @@ priv fn parse_mix_stop(raw: str, current: Option<Rgba>, dark_mode: bool, depth: 
             pct: .Some(p)
         })
     }
-    if t1.ends_with("%") {
-        let pv: view str = t1[0..(t1.len() - 1)]
-        let .Some(p) = parse_f64_css(pv.to_owned()) else { return .None }
-        if p < 0.0 || p > 100.0 { return .None }
+    if parse_mix_pct_token(t1) is .Some(p) {
         let .Some(c) = parse_color_inner(t0, current, dark_mode, depth + 1) else { return .None }
         return .Some(MixStop {
             color: Fgba {

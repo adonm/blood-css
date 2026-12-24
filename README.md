@@ -5,7 +5,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 ## Features
 
 - **Zero capabilities & zero `unsafe`** — `caps: []`, pure Blood, built on [`adonm/blood-html`](https://github.com/adonm/blood-html), `color`, and `motion`.
-- **20.7x-Faster Bloom-Filtered `RuleIndex`** — indexes rules by `#id`, `.class`, tag, attribute, and universal buckets, prunes descendant/ancestor chains with a 64-bit ancestor Bloom filter, and pools custom properties copy-on-write (`CoW`) across inherited style trees.
+- **Bloom-Filtered `RuleIndex` + Sibling Style Sharing Cache** — indexes rules by `#id`, `.class`, tag, attribute, and universal buckets, prunes descendant/ancestor chains with a 64-bit ancestor Bloom filter, reuses sibling/cousin `ComputedStyle` entries in O(1) when `RuleIndex` proves no structural, attribute, `:has()`, or state rule can distinguish them, and pools custom properties copy-on-write (`CoW`) across inherited style trees.
 - **227 / 227 WPT CSS Conformance** — verified across CSS Cascade, Selectors, Variables, Color, Media Queries, and Shadow DOM test suites.
 - **CSS Cascade Level 5, Nesting Level 1 & Container Queries** — supports `@layer` ordering (anonymous layers, nested `@layer a.b`, unlayered beating layered, `!important` layer inversion including inline `style` `!important`), CSS Nesting (`&` desugaring, implicit relative selectors, nested `@media`/`@supports`/`@layer`/`@container`), `@container` size & range queries (`container-type`, `container-name`, `container`), `revert`, `revert-layer`, `initial`/`inherit`/`unset`, `all` shorthand, Shadow DOM encapsulation, `:host`, `:host()`, and `:host-context()`.
 - **Selectors Level 4** — supports `:is()`, `:where()`, `:not()`, `:has()`, `:nth-child(An+B of S)`, `:nth-of-type()`, `:heading`, attribute selectors (`=`, `~=`, `|=`, `^=`, `$=`, `*=` with `i`/`s` flags), CSS escapes, namespaces, HTML form validation pseudo-classes (`:valid`, `:invalid`, `:checked`, `:disabled`, `:enabled`), and batch indexed matching (`match_selector_batch_indexed`).
@@ -13,10 +13,10 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zer
 
 ## Installation
 
-Add `css` to your Blood package (targets Blood `v0.0.19`):
+Add `css` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
-blood pkg add --name css github:adonm/blood-css@v0.3.0
+blood pkg add --name css github:adonm/blood-css@v0.4.0
 ```
 
 Or add the dependency directly in `package.blood` and run `blood pkg lock`:
@@ -36,7 +36,7 @@ Package {
             name: "css"
             source: .Git {
                 url: "https://github.com/adonm/blood-css.git"
-                tag: "v0.3.0"
+                tag: "v0.4.0"
             }
         }
     ]

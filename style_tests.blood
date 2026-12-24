@@ -4258,3 +4258,207 @@ test "verifies Bloom-filter, RuleIndex SkipRightmost/CheckTag, and FastDecl equi
     }
 }
 
+test "modern CSS Color 4/5 channels and calc/min/max/clamp across lengths, percentages, and colors" {
+    // Direct oklch/oklab/lab/lch/color() with none, angle units, gamut clamping, and math channels
+    assert parse_color("oklch(calc(50% + 50%) 0 none)") == .Some(Rgba.rgb(255, 255, 255))
+    assert parse_color("oklch(clamp(0, 0.5 + 0.128, 1) min(0.3, 0.2577) calc(29.23deg) / calc(25% + 25%))")
+        == .Some(Rgba { r: 255, g: 0, b: 0, a: 128 })
+    assert parse_color("oklch(0.7 0.15 calc(0.25turn + 90deg))")
+        == parse_color("oklch(0.7 0.15 180deg)")
+    assert parse_color("oklch(0.7 0.15 calc(100grad * 2))")
+        == parse_color("oklch(0.7 0.15 180deg)")
+    assert parse_color("oklch(0.7 0.15 calc(pi * 1rad))")
+        == parse_color("oklch(0.7 0.15 180deg)")
+    assert parse_color("oklab(calc(25% + 25%) calc(50%) calc(-50%) / calc(0.25 + 0.25))")
+        == parse_color("oklab(0.5 0.2 -0.2 / 0.5)")
+    assert parse_color("oklab(1 none none)") == .Some(Rgba.rgb(255, 255, 255))
+    assert parse_color("lab(calc(20% + 26.2775%) -47.5621 48.5837)") == .Some(Rgba.rgb(0, 128, 0))
+    assert parse_color("lch(46.2775% calc(60 + 7.9892) calc(100deg + 34.3912deg))") == .Some(Rgba.rgb(0, 128, 0))
+    assert parse_color("color(display-p3 calc(0.4 + 0.4) min(0.5, 0.3) clamp(0, 0.2, 1) / calc(50% + 25%))")
+        == .Some(Rgba { r: 221, g: 64, b: 37, a: 191 })
+    assert parse_color("color(srgb calc(0.5 + 0.5) none calc(50% - 50%) / calc(100% / 2))")
+        == .Some(Rgba { r: 255, g: 0, b: 0, a: 128 })
+    assert parse_color("color(srgb-linear calc(0.25 * 2) 0.5 0.5)") == .Some(Rgba.rgb(188, 188, 188))
+    assert parse_color("rgb(calc(100 + 55) calc(50% + 25%) clamp(0, 300, 255) / calc(50% + 0.25))")
+        == .Some(Rgba { r: 155, g: 191, b: 255, a: 191 })
+    assert parse_color("hsl(calc(120deg * 2) calc(50% + 50%) calc(25% + 25%))")
+        == .Some(Rgba.rgb(0, 0, 255))
+
+    // color-mix() with calc() percentages across srgb, oklab, oklch, and hsl
+    assert parse_color("color-mix(in srgb, #ffffff calc(25% + 25%), #000000)")
+        == .Some(Rgba.rgb(128, 128, 128))
+    assert parse_color("color-mix(in oklab, white calc(20% + 30%), black)")
+        == parse_color("color-mix(in oklab, white 50%, black 50%)")
+    assert parse_color("color-mix(in oklch, red calc(50% - 0%), blue)")
+        == parse_color("color-mix(in oklch, red 50%, blue 50%)")
+    assert parse_color("color-mix(in hsl shorter hue, red calc(50%), blue)")
+        == .Some(Rgba.rgb(255, 0, 255))
+
+    // calc/min/max/clamp for percentages, font-size, line-height, opacity, transform, and light-dark() with Palette
+    let doc_html = """
+        <style>
+          #parent { font-size: 16px; }
+          #box {
+            width: calc(25% + 50%);
+            height: clamp(10%, 45%, 80%);
+            font-size: calc(100% + 4px);
+            line-height: calc(100% + 50%);
+            opacity: calc(50% + 25%);
+            transform: translateX(calc(20% + 30%));
+            color: light-dark(oklch(0.628 0.2577 29.23deg), color(display-p3 0.5 0.5 0.5));
+            background: color-mix(in srgb, light-dark(#000000, #ffffff) calc(25% + 25%), #ff0000);
+          }
+          #lh-px {
+            font-size: 16px;
+            line-height: calc(16px + 8px);
+            width: min(80%, 50%);
+          }
+        </style>
+        <div id="parent">
+          <div id="box">Box</div>
+          <div id="lh-px">Line</div>
+        </div>
+    """
+    let dom = html.parse_html(doc_html)
+    let light_tree = resolve_styles(dom, Palette.light())
+    let dark_tree = resolve_styles(dom, Palette.dark())
+    let .Some(box) = dom.get_element_by_id("box") else { assert false; return }
+    let .Some(lh_px) = dom.get_element_by_id("lh-px") else { assert false; return }
+
+    let ls = light_tree.get(box)
+    let ds = dark_tree.get(box)
+    assert ls.width_mode == .Percent
+    assert ls.width_percent == .Some(75.0)
+    assert ls.height_mode == .Percent
+    assert ls.height_percent == .Some(45.0)
+    assert ls.font_size == 20.0
+    assert ls.line_height == 1.5
+    assert ls.opacity == 0.75
+    assert ls.translate_x_pct == 50.0
+    assert ls.color == Rgba.rgb(255, 0, 0)
+    assert ls.background == .Some(Rgba.rgb(128, 0, 0))
+    assert ds.color == Rgba.rgb(128, 128, 128)
+    assert ds.background == .Some(Rgba.rgb(255, 128, 128))
+
+    let lps = light_tree.get(lh_px)
+    assert lps.line_height == 1.5
+    assert lps.width_mode == .Percent
+    assert lps.width_percent == .Some(50.0)
+}
+
+test "sibling style sharing cache is 100% bit-exact with unshared resolution across edge cases" {
+    // 1. High-sharing list/grid DOM with custom props, light-dark(), @container, and ::before
+    let clean_html = """
+        <style>
+          :root { --accent: oklch(62% 0.18 250); --bg: light-dark(#fff, #111); }
+          .grid { display: flex; flex-wrap: wrap; gap: 12px; }
+          .grid > .card { container-type: inline-size; width: 320px; padding: 12px; background: var(--bg); color: var(--accent); }
+          .card .badge { font-size: 12px; font-weight: bold; }
+          .card .badge::before { content: "["; }
+          @container (min-width: 300px) { .card .title { font-size: 20px; } }
+          a[href] { color: #60a5fa; }
+          tr:first-child { font-weight: bold; }
+        </style>
+        <section class="grid">
+          <article class="card"><span class="badge">A</span><h3 class="title">1</h3></article>
+          <article class="card"><span class="badge">B</span><h3 class="title">2</h3></article>
+          <article class="card"><span class="badge">C</span><h3 class="title">3</h3></article>
+          <article class="card"><span class="badge">D</span><h3 class="title">4</h3></article>
+        </section>
+    """
+    let dom_clean = html.parse_html(clean_html)
+    let pal = Palette.dark()
+    let media = media_from_palette(pal)
+    let sh_clean = resolve_styles_with_context_inner(dom_clean, [], pal, media, true)
+    let un_clean = resolve_styles_with_context_inner(dom_clean, [], pal, media, false)
+    assert sh_clean.styles == un_clean.styles
+
+    // 2. Torture-test DOM with structural pseudos, sibling combinators, attributes, IDs, inline styles,
+    //    :has(), :empty, form states, UA-default attrs, and attr() content
+    let edge_html = """
+        <style>
+          ul.items > li.row { color: #aaaaaa; padding: 4px; }
+          ul.items > li.row:first-child { color: #ff0000; }
+          ul.items > li.row:last-child { color: #0000ff; }
+          ul.items > li.row:nth-child(even) { background: #222222; }
+          ul.items > li.row:empty { display: none; }
+          div.sib { margin-top: 2px; }
+          div.sib + div.sib { margin-top: 10px; }
+          div.sib ~ div.sib { padding-left: 6px; }
+          .box { color: #cccccc; }
+          .box:has(> span.hit) { color: #00ff00; }
+          .box[data-flag="on"] { font-weight: bold; }
+          #unique { opacity: 0.5; }
+          [class="attr-cls"]:first-child { border-radius: 9px; }
+          .lbl::after { content: attr(data-tag); }
+          section:first-child .nested { padding: 20px; }
+          section .nested { padding: 4px; }
+          input:checked { opacity: 0.4; }
+          input:disabled { opacity: 0.2; }
+        </style>
+        <ul class="items">
+          <li class="row">One</li>
+          <li class="row">Two</li>
+          <li class="row"></li>
+          <li class="row" id="unique">Four</li>
+          <li class="row" style="color: #123456; padding: 9px !important;">Five</li>
+        </ul>
+        <div>
+          <div class="sib">S1</div>
+          <div class="sib">S2</div>
+          <div class="sib">S3</div>
+        </div>
+        <div>
+          <div class="box"><span class="hit">H</span></div>
+          <div class="box"><span>No</span></div>
+          <div class="box" data-flag="on">Flag</div>
+          <div class="box" dir="rtl">RTL</div>
+          <div class="box" hidden>Hidden</div>
+        </div>
+        <div>
+          <span class="attr-cls">A1</span>
+          <span class="attr-cls">A2</span>
+        </div>
+        <div>
+          <span class="lbl" data-tag="x">L1</span>
+          <span class="lbl" data-tag="y">L2</span>
+          <a href="/one">Link</a>
+          <a>Plain</a>
+          <dialog open>Open</dialog>
+          <dialog>Closed</dialog>
+        </div>
+        <div>
+          <section><p class="nested">First sec</p></section>
+          <section><p class="nested">Second sec</p></section>
+        </div>
+        <div>
+          <input type="checkbox" checked>
+          <input type="checkbox">
+          <input type="text" disabled>
+          <input type="text">
+        </div>
+    """
+    let dom_edge = html.parse_html(edge_html)
+    let sh_edge = resolve_styles_with_context_inner(dom_edge, [], pal, media, true)
+    let un_edge = resolve_styles_with_context_inner(dom_edge, [], pal, media, false)
+    assert sh_edge.styles == un_edge.styles
+
+    // 3. Universal structural pseudo-class disables sharing cleanly and stays bit-exact
+    let univ_html = """
+        <style>
+          :first-child { font-weight: bold; }
+          .item { color: #334455; }
+        </style>
+        <div>
+          <span class="item">1</span>
+          <span class="item">2</span>
+          <span class="item">3</span>
+        </div>
+    """
+    let dom_univ = html.parse_html(univ_html)
+    let sh_univ = resolve_styles_with_context_inner(dom_univ, [], pal, media, true)
+    let un_univ = resolve_styles_with_context_inner(dom_univ, [], pal, media, false)
+    assert sh_univ.styles == un_univ.styles
+}
+
+
