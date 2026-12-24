@@ -4461,4 +4461,334 @@ test "sibling style sharing cache is 100% bit-exact with unshared resolution acr
     assert sh_univ.styles == un_univ.styles
 }
 
+test "evaluates CSS Conditional Rules L3/L4 @supports declarations, combinators, selector(), and nesting" {
+    // Direct eval_supports_query API checks: known vs unknown properties & values
+    assert eval_supports_query("(display: grid)")
+    assert eval_supports_query("(display: flex !important)")
+    assert !eval_supports_query("(display: totally-bogus)")
+    assert !eval_supports_query("(totally-fake-prop: 1px)")
+    assert !eval_supports_query("(-webkit-unknown-prop: 1px)")
+    assert eval_supports_query("(-webkit-transform: translateX(4px))")
+
+    // CSS Color 4/5, units, container queries, grid tracks, custom properties, var(), wide keywords
+    assert eval_supports_query("(color: oklch(65% 0.15 240))")
+    assert eval_supports_query("(color: color-mix(in oklch, red 40%, blue))")
+    assert eval_supports_query("(color: light-dark(#fff, #000))")
+    assert eval_supports_query("(color: currentColor)")
+    assert !eval_supports_query("(color: not-a-color-at-all)")
+    assert eval_supports_query("(container-type: inline-size)")
+    assert !eval_supports_query("(container-type: bogus)")
+    assert eval_supports_query("(width: clamp(1rem, 2vw, 3rem))")
+    assert eval_supports_query("(width: 100dvh)")
+    assert !eval_supports_query("(width: 100bogus)")
+    assert eval_supports_query("(grid-template-columns: repeat(3, 1fr))")
+    assert !eval_supports_query("(grid-template-columns: subgrid)")
+    assert eval_supports_query("(--my-Token: 42px)")
+    assert eval_supports_query("(--empty-token: )")
+    assert eval_supports_query("(color: var(--accent))")
+    assert !eval_supports_query("(unknown-prop: var(--accent))")
+    assert !eval_supports_query("(color: var(not-custom))")
+    assert eval_supports_query("(all: unset)")
+    assert !eval_supports_query("(all: red)")
+    assert !eval_supports_query("(font-family: sans-serif;)")
+
+    // Exact L3/L4 boolean grammar: not / and / or / nested parens / general-enclosed
+    assert eval_supports_query("not (display: bogus)")
+    assert !eval_supports_query("not (display: grid)")
+    assert !eval_supports_query("not(display: bogus)")
+    assert eval_supports_query("(not (display: bogus)) and (display: grid)")
+    assert eval_supports_query("not (not (display: grid))")
+    assert eval_supports_query("((display: grid) and (display: flex)) or (display: bogus)")
+    assert !eval_supports_query("(display: grid) and (display: flex) or (display: block)")
+    assert !eval_supports_query("not (display: bogus) and (display: grid)")
+    assert !eval_supports_query("unknown(foo)")
+    assert eval_supports_query("not unknown(foo)")
+    assert eval_supports_query("(display: grid) or unknown(foo)")
+    assert !eval_supports_query("(display: grid) or bareword")
+
+    // @supports selector(...) including Selectors L4 and case preservation
+    assert eval_supports_query("selector(:has(> p))")
+    assert eval_supports_query("selector(:is(.a, .b))")
+    assert eval_supports_query("selector(:where(.a, #b))")
+    assert eval_supports_query("selector(li:nth-child(2n of .item))")
+    assert eval_supports_query("selector(div:not(.a, .b))")
+    assert eval_supports_query("selector([data-Key=\"Val\"])")
+    assert !eval_supports_query("selector(:has(:has(a)))")
+    assert !eval_supports_query("selector(:definitely-not-a-pseudo)")
+    assert eval_supports_query("not selector(:definitely-not-a-pseudo)")
+    assert eval_supports_query("(selector(:has(img))) and (color: oklch(65% 0.15 240))")
+
+    // Nested @supports + @media + @layer inside a stylesheet
+    let doc_html = """
+        <style>
+          @layer base, enhanced;
+          @layer base {
+            #box { color: #111111; padding: 4px; margin-top: 2px; }
+          }
+          @supports (display: grid) and (color: oklch(65% 0.15 240)) {
+            @supports selector(:has(> span)) {
+              @media (min-width: 600px) {
+                @layer enhanced {
+                  #box:has(> span) { color: #22aa44; padding: 12px; }
+                }
+              }
+            }
+          }
+          @supports (totally-unknown-prop: 1px) {
+            #box { color: #ff0000; }
+          }
+          @supports (display: grid) and (display: flex) or (display: block) {
+            #box { margin-top: 99px; }
+          }
+          @supports (not (grid-template-columns: subgrid)) and (container-type: inline-size) {
+            #box { margin-top: 10px; }
+          }
+        </style>
+        <div id="box"><span>ok</span></div>
+    """
+    let dom = html.parse_html(doc_html)
+    let tree = resolve_styles_with_context(
+        dom, [], Palette.light(), MediaContext { viewport_width: 900.0, viewport_height: 700.0, dark_mode: false },
+    )
+    let .Some(box_id) = dom.get_element_by_id("box") else { assert false; return }
+    let st = tree.get(box_id)
+    assert st.color == Rgba.rgb(0x22, 0xaa, 0x44)
+    assert st.padding.top == 12.0
+    assert st.margin.top == 10.0
+}
+
+test "enforces Selectors L4 :is() forgiving parsing, :where() zero specificity, and RuleIndex bucketing" {
+    let doc_html = """
+        <style>
+          /* :is() takes highest specificity of its valid arguments, forgiving invalid items & ::before */
+          :is(#hero, .low, :unknown-pseudo-xyz, ::before) { color: #118822; }
+          div.a.b.c { color: #cc2222; }
+
+          /* :where() ALWAYS has (0, 0, 0) specificity, even with #id inside */
+          :where(#hero, .a.b.c, :unknown-pseudo-xyz) { padding-left: 40px; margin-top: 8px; }
+          div { padding-left: 10px; }
+
+          /* Empty / all-invalid :is() and :where() never match and do not break sibling rules */
+          :is(:bad-pseudo-1, :bad-pseudo-2) { color: #ff00ff; }
+          :where(:bad-pseudo-1) { padding-left: 99px; }
+
+          /* Concrete-bucketed :where(h1, h2, h3) and :is(.btn, .cta) */
+          :where(h1, h2, h3) { font-weight: bold; margin-bottom: 6px; }
+          :is(.btn, .cta) { padding-top: 6px; border-radius: 4px; }
+        </style>
+        <div id="hero" class="a b c low">Hero</div>
+        <h2 id="sub">Heading</h2>
+        <button id="b1" class="btn">One</button>
+        <button id="b2" class="btn">Two</button>
+        <a id="b3" class="cta">Three</a>
+    """
+    let dom = html.parse_html(doc_html)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let shared = resolve_styles_with_context_inner(dom, [], pal, media, true)
+    let unshared = resolve_styles_with_context_inner(dom, [], pal, media, false)
+    assert shared.styles == unshared.styles
+
+    let .Some(hero) = dom.get_element_by_id("hero") else { assert false; return }
+    let .Some(sub) = dom.get_element_by_id("sub") else { assert false; return }
+    let .Some(b1) = dom.get_element_by_id("b1") else { assert false; return }
+    let .Some(b2) = dom.get_element_by_id("b2") else { assert false; return }
+    let .Some(b3) = dom.get_element_by_id("b3") else { assert false; return }
+
+    // :is(#hero, .low) has (1,0,0) > div.a.b.c (0,3,1)
+    assert shared.get(hero).color == Rgba.rgb(0x11, 0x88, 0x22)
+    // div (0,0,1) beats :where(#hero, .a.b.c) (0,0,0) on padding-left, while :where still sets margin-top
+    assert shared.get(hero).padding.left == 10.0
+    assert shared.get(hero).margin.top == 8.0
+    // Concrete-bucketed :where(h1, h2, h3) and :is(.btn, .cta)
+    assert shared.get(sub).font_weight == .Bold
+    assert shared.get(sub).margin.bottom == 6.0
+    assert shared.get(b1).padding.top == 6.0
+    assert shared.get(b1).border_radius == 4.0
+    assert shared.get(b2).padding.top == 6.0
+    assert shared.get(b3).padding.top == 6.0
+}
+
+test "matches Selectors L4 :has() descendant, child, adjacent/general sibling, :not(:has()), and specificity" {
+    let doc_html = """
+        <style>
+          .card { padding: 4px; color: #222222; border-radius: 0px; }
+          /* Descendant :has(img) */
+          .card:has(img) { padding-top: 20px; }
+          /* Direct child :has(> p) */
+          .card:has(> p) { padding-right: 16px; }
+          /* Negated :not(:has(img)) */
+          .card:not(:has(img)) { padding-bottom: 14px; }
+          /* Adjacent sibling :has(+ p) */
+          h2:has(+ p) { color: #008844; }
+          /* General sibling :has(~ ul) */
+          h2:has(~ ul) { margin-bottom: 18px; }
+          /* Chained relative selector :has(> p + span) */
+          .card:has(> p + span) { border-radius: 9px; }
+          /* Specificity: .card:has(#featured, .x) has (1, 1, 0) > .card.a.b.c (0, 4, 0) */
+          .card:has(#featured, .x) { color: #3366cc; }
+          .card.a.b.c { color: #cc3333; }
+        </style>
+        <div id="c1" class="card a b c">
+          <div class="wrap"><img id="featured" src="a.png"></div>
+          <p>Lead</p>
+          <span>Caption</span>
+        </div>
+        <div id="c2" class="card">
+          <div><p>Nested only</p></div>
+        </div>
+        <section>
+          <h2 id="h-adj">Title 1</h2>
+          <p>Para</p>
+          <ul><li>Item</li></ul>
+        </section>
+        <section>
+          <h2 id="h-gen">Title 2</h2>
+          <div>Spacer</div>
+          <ul><li>Item</li></ul>
+        </section>
+    """
+    let dom = html.parse_html(doc_html)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let shared = resolve_styles_with_context_inner(dom, [], pal, media, true)
+    let unshared = resolve_styles_with_context_inner(dom, [], pal, media, false)
+    assert shared.styles == unshared.styles
+
+    let .Some(c1) = dom.get_element_by_id("c1") else { assert false; return }
+    let .Some(c2) = dom.get_element_by_id("c2") else { assert false; return }
+    let .Some(h_adj) = dom.get_element_by_id("h-adj") else { assert false; return }
+    let .Some(h_gen) = dom.get_element_by_id("h-gen") else { assert false; return }
+
+    let s1 = shared.get(c1)
+    assert s1.padding.top == 20.0
+    assert s1.padding.right == 16.0
+    assert s1.padding.bottom == 4.0
+    assert s1.border_radius == 9.0
+    assert s1.color == Rgba.rgb(0x33, 0x66, 0xcc)
+
+    let s2 = shared.get(c2)
+    assert s2.padding.top == 4.0
+    assert s2.padding.right == 4.0
+    assert s2.padding.bottom == 14.0
+    assert s2.border_radius == 0.0
+
+    assert shared.get(h_adj).color == Rgba.rgb(0x00, 0x88, 0x44)
+    assert shared.get(h_adj).margin.bottom == 18.0
+    assert shared.get(h_gen).color != Rgba.rgb(0x00, 0x88, 0x44)
+    assert shared.get(h_gen).margin.bottom == 18.0
+}
+
+test "matches Selectors L4 :nth-child(An+B of S), :nth-last-child(An+B of S), and complex :not(S1, S2)" {
+    let doc_html = """
+        <style>
+          li { color: #222222; padding-left: 0px; margin-right: 0px; }
+          /* 2nd element matching .item:not(.skip) from start -> #n3 */
+          ul > li:nth-child(2 of .item:not(.skip)) { color: #0077cc; }
+          /* 1st element matching [data-pick] from end -> #n4 (also tests attr inside of S + sibling sharing!) */
+          ul > li:nth-last-child(1 of [data-pick]) { padding-left: 15px; }
+          /* Complex selector list :not(S1, S2) with exact specificity */
+          ul > li:not(.skip, [data-pick], #n1) { margin-right: 11px; }
+          /* Specificity: li:not(#never, .x) has (1, 0, 1) > li.a.b.c (0, 3, 1) */
+          li:not(#never, .x) { font-weight: bold; }
+          li.item.a.b { font-weight: normal; }
+        </style>
+        <ul>
+          <li id="n1" class="item a b" data-pick="1">1</li>
+          <li id="n2" class="item skip">2</li>
+          <li id="n3" class="item">3</li>
+          <li id="n4" class="other" data-pick="2">4</li>
+          <li id="n5" class="other">5</li>
+        </ul>
+    """
+    let dom = html.parse_html(doc_html)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let shared = resolve_styles_with_context_inner(dom, [], pal, media, true)
+    let unshared = resolve_styles_with_context_inner(dom, [], pal, media, false)
+    assert shared.styles == unshared.styles
+
+    let .Some(n1) = dom.get_element_by_id("n1") else { assert false; return }
+    let .Some(n2) = dom.get_element_by_id("n2") else { assert false; return }
+    let .Some(n3) = dom.get_element_by_id("n3") else { assert false; return }
+    let .Some(n4) = dom.get_element_by_id("n4") else { assert false; return }
+    let .Some(n5) = dom.get_element_by_id("n5") else { assert false; return }
+
+    assert shared.get(n1).color == Rgba.rgb(0x22, 0x22, 0x22)
+    assert shared.get(n3).color == Rgba.rgb(0x00, 0x77, 0xcc)
+    assert shared.get(n4).padding.left == 15.0
+    assert shared.get(n1).padding.left == 0.0
+    assert shared.get(n1).margin.right == 0.0
+    assert shared.get(n2).margin.right == 0.0
+    assert shared.get(n3).margin.right == 11.0
+    assert shared.get(n4).margin.right == 0.0
+    assert shared.get(n5).margin.right == 11.0
+    assert shared.get(n1).font_weight == .Bold
+}
+
+test "fast-path stylesheet parser, interned layers, FastSingleSelector, and lazy FastDecl match full cascade" {
+    let sheet = """
+        /* Leading comment before layers */
+        @layer reset, base, components, utilities;
+        @layer reset {
+          * { box-sizing: border-box; }
+          :where(h1, h2) { margin: 0px; }
+        }
+        @layer base {
+          /* Mid-file comment */
+          :root { --fg: #203040; }
+          body { color: var(--fg); font-size: 16px; }
+          p { padding: 4px; }
+        }
+        @supports (display: flex) and (color: oklch(65% 0.15 240)) {
+          @layer components {
+            .card {
+              display: flex;
+              padding: 10px 12px;
+              background-color: #fafafa;
+              & > .title { font-size: 20px; color: #112233; }
+            }
+          }
+        }
+        @layer utilities {
+          .p-16, .pad-lg { padding: 16px; }
+          #special { color: #00aa55; }
+        }
+    """
+    let parsed = parse_stylesheet(sheet)
+    assert parsed.rules.len() == 9
+
+    let dom = html.parse_html("""
+        <body>
+          <div class="card p-16">
+            <h2 class="title">A</h2>
+            <p id="special">Hello</p>
+          </div>
+          <div class="card p-16">
+            <h2 class="title">B</h2>
+            <p>World</p>
+          </div>
+        </body>
+    """)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let shared = resolve_styles_with_context_inner(dom, [sheet.clone()], pal, media, true)
+    let unshared = resolve_styles_with_context_inner(dom, [sheet], pal, media, false)
+    assert shared.styles == unshared.styles
+
+    let cards = query_selector_all(dom, html.ROOT_NODE, ".card")
+    assert cards.is_ok()
+    let card_list = cards.ok() ?? []
+    assert card_list.len() == 2
+    assert shared.get(card_list[0]).display == .Flex
+    assert shared.get(card_list[0]).padding.top == 16.0
+    assert shared.get(card_list[0]).background == .Some(Rgba.rgb(0xfa, 0xfa, 0xfa))
+    assert shared.get(card_list[1]).padding.top == 16.0
+
+    let .Some(special) = dom.get_element_by_id("special") else { assert false; return }
+    assert shared.get(special).color == Rgba.rgb(0x00, 0xaa, 0x55)
+    assert shared.get(special).padding.top == 4.0
+}
+
+
 
