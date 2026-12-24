@@ -1,3 +1,9 @@
+> **Moved to [`adonm/blood-web`](https://github.com/adonm/blood-web):** This package is now maintained inside the unified 10-package `blood-web` workspace at `pkg/css`.
+>
+> ```sh
+> blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/css
+> ```
+
 # blood-css (`css`)
 
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero `unsafe`, zero FFI) **CSS3 / Cascade Level 5** stylesheet parser, Selectors Level 4 matcher, and Bloom-filtered `RuleIndex` style resolution engine (`namespace css`).
